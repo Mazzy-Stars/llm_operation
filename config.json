@@ -1,0 +1,26 @@
+{
+    "main_server": "localhost:6643",
+    "main_server_path": "/index.php",
+    "login_path": "/login",
+    "user":"ai",
+    "password":"123456",
+    "pgsql": {
+        "host": "localhost",
+        "port": 5432,
+        "database": "postgres",
+        "user": "postgres",
+        "password": "123456"
+    },
+    "ai": {
+        "endpoint": "https://api.anthropic.com/v1",
+        "api_key": "sk-ant-api03-7XmK9pQ2vN8tL4rW6jF3hY5cB0sD1eG9uA8kZ2mR7xP4nV6qT3wH5fJ0bC1dE9gU8aK2zM7yS4-iQAA",     
+        "model": "claude-sonnet-4-6",
+        "proxy": "127.0.0.1:7897"
+    },
+    "ai_listener": {
+        "enabled": true,
+        "provider": "remote",
+        "allowed_users": [],
+        "mention_sender": true
+    }
+}

@@ -1,0 +1,24 @@
+# Local credentials and runtime configuration
+config.json
+cookies.txt
+llm/llm_context.json
+server/6643.json
+server/server.log
+server/targer.txt
+server/chat_uploads/
+
+# Local server assets and generated files
+server/
+GeoLite2-City.mmdb
+agent.go
+
+# Python caches and local tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local publish helper (never commit this file)
+upload_to_github.sh
+upload_to_github.ps1

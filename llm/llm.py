@@ -1,0 +1,556 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+import requests
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+CONFIG_FILE = BASE_DIR / "config.json"
+
+ANTHROPIC_VERSION = "2023-06-01"
+
+from llm.llm_websocket import register_websocket_tools
+from llm.local_files import register_local_file_tools
+from llm.llm_task import AsyncTaskRunner, load_context, new_task_id, save_context
+from llm.api_reference import load_api_reference
+from llm.translation import needs_translation, translation_messages
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are a concise TeamServer/WebSocket operations assistant. "
+    "Use registered Python tools instead of inventing raw WebSocket payloads. "
+    "Only report an action as successful when its Python tool returns success. "
+    "Use local read-only tools when TeamServer is offline. "
+    "Binary files may be inspected only for metadata. "
+    "Remote mutations require explicit user intent. "
+    "Local command, write, delete, and move tools require the exact user-provided confirm=CONFIRM; never invent it.\n\n"
+    "Short API reference:\n" + load_api_reference()
+)
+
+
+class Chat:
+    def __init__(self,
+                 config_path: Optional[str | Path] = None,
+                 *,
+                 endpoint: Optional[str] = None,
+                 api_key: Optional[str] = None,
+                 model: Optional[str] = None,
+                 provider: Optional[str] = None,
+                 proxy: Optional[str] = None,
+                 system: Optional[str] = None,
+                 temperature: float = 0.7,
+                 max_tokens: int = 1024,
+                 timeout: int = 60,
+                 retries: int = 2,
+                 verify: bool = True,
+                 websocket_tools: bool = False,
+                 max_tool_steps: int = 4,
+                 translate_input: bool = True):
+        cfg_ai, cfg_root = self._load_config(config_path)
+
+        raw_url = endpoint or cfg_ai.get("endpoint") or ""
+        self.provider = (provider or cfg_ai.get("provider") or self._guess_provider(raw_url)).lower()
+        self.endpoint = self._normalize_url(raw_url, self.provider)
+
+        self.api_key = api_key or cfg_ai.get("api_key") or os.environ.get("LLM_API_KEY", "")
+        self.model = model or cfg_ai.get("model") or os.environ.get("LLM_MODEL", "")
+        self.max_tokens = int(cfg_ai.get("max_tokens") or max_tokens)
+        self.anthropic_version = cfg_ai.get("version") or ANTHROPIC_VERSION
+        self.thinking = bool(cfg_ai.get("thinking", False))
+        self.thinking_budget = int(cfg_ai.get("thinking_budget") or 2048)
+        self.reasoning_effort = cfg_ai.get("reasoning_effort")
+
+        # 代理優先級：參數 > ai.proxy > 根目錄 proxy；trust_env=False 避免被系統代理劫持
+        proxy = proxy if proxy is not None else (cfg_ai.get("proxy") or cfg_root.get("proxy", ""))
+        self.proxies = {"http": f"http://{proxy}", "https": f"http://{proxy}"} if proxy else None
+
+        self._session = requests.Session()
+        self._session.trust_env = False
+        self._session.verify = verify
+
+        self.temperature = temperature
+        self.timeout = timeout
+        self.retries = retries
+        self.max_tool_steps = max(1, int(max_tool_steps))
+        self.translate_input = bool(cfg_ai.get("translate_input", translate_input))
+        self._translation_cache: Dict[str, str] = {}
+        self.last_reasoning = ""
+        self.last_task_id = ""
+        self._chat_lock = threading.RLock()
+        # 同一個 Chat 的歷史必須按提交順序處理，避免多個輸入互相串歷史。
+        self._task_runner = AsyncTaskRunner(self._run_async_chat, max_workers=1)
+        self._tools: Dict[str, dict] = {}
+        if websocket_tools:
+            register_websocket_tools(self.register_tool)
+            register_local_file_tools(self.register_tool)
+
+        self.messages: List[dict] = []
+        system = system or DEFAULT_SYSTEM_PROMPT
+        self.messages.append({"role": "system", "content": system})
+        self._system_messages = [m.copy() for m in self.messages]
+        self.context_file = Path(__file__).resolve().with_name("llm_context.json")
+        saved_messages = load_context(self.context_file)
+        if saved_messages:
+            self.messages = saved_messages
+            system_indices = [i for i, m in enumerate(self.messages) if m.get("role") == "system"]
+            if system_indices:
+                self.messages[system_indices[0]]["content"] = system
+            else:
+                self.messages.insert(0, {"role": "system", "content": system})
+        self._save_context()
+
+        if not self.endpoint or not self.api_key:
+            raise LLMError("missing ai.endpoint / ai.api_key, check config.json")
+        if not self.model:
+            raise LLMError("missing ai.model, check config.json")
+
+    def register_tool(self,
+                      name: str,
+                      description: str,
+                      function: Callable[..., Any],
+                      parameters: Optional[dict] = None):
+        """註冊一個可由模型調用的函數。"""
+        if not name or not callable(function):
+            raise ValueError("tool name and callable function are required")
+        self._tools[str(name)] = {
+            "description": str(description or ""),
+            "function": function,
+            "parameters": parameters or {
+                "type": "object", "properties": {}, "required": [],
+            },
+        }
+        return self
+
+    # ---------------- 配置 ----------------
+    @staticmethod
+    def _load_config(config_path):
+        path = Path(config_path) if config_path else CONFIG_FILE
+        if not path.is_file():
+            return {}, {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}, {}
+        return data.get("ai") or {}, data
+
+    @staticmethod
+    def _guess_provider(url: str) -> str:
+        u = (url or "").lower().rstrip("/")
+        if "anthropic" in u or u.endswith("/messages"):
+            return "anthropic"
+        return "openai"
+
+    @staticmethod
+    def _normalize_url(url: str, provider: str) -> str:
+        """接受 base、/v1、完整端點三種寫法。"""
+        url = (url or "").rstrip("/")
+        if not url:
+            return ""
+
+        if provider == "anthropic":
+            if url.endswith("/messages"):
+                return url
+            if url.endswith("/v1"):
+                return url + "/messages"
+            return url + "/v1/messages"
+
+        if url.endswith("/chat/completions"):
+            return url
+        if url.endswith("/v1"):
+            return url + "/chat/completions"
+        return url + "/v1/chat/completions"
+
+    # ---------------- 請求 ----------------
+    def _headers(self) -> dict:
+        if self.provider == "anthropic":
+            return {
+                "x-api-key": self.api_key,
+                "anthropic-version": self.anthropic_version,
+                "content-type": "application/json",
+            }
+        return {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+    def _tool_definitions(self) -> list[dict]:
+        if self.provider == "anthropic":
+            return [
+                {
+                    "name": name,
+                    "description": spec["description"],
+                    "input_schema": spec["parameters"],
+                }
+                for name, spec in self._tools.items()
+            ]
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": spec["description"],
+                    "parameters": spec["parameters"],
+                },
+            }
+            for name, spec in self._tools.items()
+        ]
+
+    def _payload(self, messages: List[dict], tools: Optional[list[dict]] = None) -> dict:
+        if self.provider == "anthropic":
+            # Anthropic：system 放頂層，messages 只能是 user / assistant
+            system_parts = [m["content"] for m in messages if m.get("role") == "system"]
+            convo = [{"role": m["role"], "content": m["content"]}
+                     for m in messages if m.get("role") in ("user", "assistant")]
+            payload = {
+                "model": self.model,
+                "max_tokens": self.max_tokens,
+                "messages": convo,
+            }
+            if self.thinking:
+                payload["thinking"] = {
+                    "type": "enabled",
+                    "budget_tokens": min(self.thinking_budget, max(1, self.max_tokens - 1)),
+                }
+            else:
+                payload["temperature"] = self.temperature
+            if system_parts:
+                payload["system"] = "\n".join(system_parts)
+            if tools:
+                payload["tools"] = tools
+            return payload
+
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.temperature,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
+        return payload
+
+    @staticmethod
+    def _extract_openai_message(data: dict) -> dict:
+        try:
+            message = data["choices"][0]["message"]
+        except (KeyError, IndexError, TypeError):
+            return {}
+        return message if isinstance(message, dict) else {}
+
+    def _extract_reasoning(self, data: dict) -> str:
+        """读取供应商返回的思考字段或文本中的 think 标签。"""
+        if self.provider == "anthropic":
+            blocks = data.get("content") if isinstance(data, dict) else None
+            if isinstance(blocks, list):
+                return "\n".join(
+                    str(block.get("thinking", "")).strip()
+                    for block in blocks
+                    if isinstance(block, dict)
+                    and block.get("type") == "thinking"
+                    and block.get("thinking")
+                ).strip()
+            return ""
+
+        message = self._extract_openai_message(data)
+        reasoning = (
+            message.get("reasoning_content")
+            or message.get("reasoning")
+            or message.get("thinking")
+            or message.get("analysis")
+        )
+        if reasoning is None:
+            reasoning = next(
+                (data.get(key, "") for key in ("reasoning_content", "reasoning", "thinking", "analysis")
+                 if isinstance(data, dict) and data.get(key)),
+                "",
+            )
+        if isinstance(reasoning, list):
+            reasoning = "".join(
+                item.get("text", "") if isinstance(item, dict) else str(item)
+                for item in reasoning
+            )
+        if reasoning:
+            return str(reasoning).strip()
+        text = message.get("content", "")
+        if isinstance(text, str):
+            match = re.search(r"<think(?:ing)?>(.*?)</think(?:ing)?>", text, re.I | re.S)
+            if match:
+                return match.group(1).strip()
+        return ""
+
+    @staticmethod
+    def _extract_text(data: dict) -> str:
+        # OpenAI
+        try:
+            text = data["choices"][0]["message"]["content"] or ""
+            if isinstance(text, str):
+                text = re.sub(r"<think(?:ing)?>.*?</think(?:ing)?>", "", text, flags=re.I | re.S)
+            return text.strip() if isinstance(text, str) else text
+        except (KeyError, IndexError, TypeError):
+            pass
+        # Anthropic：content 是 block 列表
+        blocks = data.get("content")
+        if isinstance(blocks, list):
+            return "".join(
+                b.get("text", "") for b in blocks
+                if isinstance(b, dict) and b.get("type") != "thinking"
+            ).strip()
+        raise LLMError("unexpected response format: " + json.dumps(data, ensure_ascii=False)[:300])
+
+    def _post_data(self, messages: List[dict], tools: Optional[list[dict]] = None,
+                   *, translate: bool = True) -> dict:
+        payload = self._payload(self._prepare_messages(messages) if translate else messages, tools)
+        headers = self._headers()
+
+        last_err = None
+        for attempt in range(self.retries + 1):
+            try:
+                resp = self._session.post(self.endpoint, headers=headers, json=payload,
+                                          proxies=self.proxies, timeout=self.timeout)
+                if resp.status_code == 200:
+                    return resp.json()
+
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.retries:
+                    last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise LLMError(f"HTTP {resp.status_code}: {resp.text[:400]}")
+            except requests.RequestException as e:
+                last_err = f"{type(e).__name__}: {e}"
+                if attempt < self.retries:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise LLMError(f"request failed: {last_err}") from e
+        raise LLMError(f"request failed: {last_err}")
+
+    def _post(self, messages: List[dict]) -> str:
+        data = self._post_data(messages)
+        self.last_reasoning = self._extract_reasoning(data)
+        return self._extract_text(data)
+
+    def _translate_input(self, text: str) -> str:
+        """Translate non-English user input before it enters chat context."""
+        text = str(text)
+        if not self.translate_input or not needs_translation(text):
+            return text
+        if text in self._translation_cache:
+            return self._translation_cache[text]
+        data = self._post_data(translation_messages(text), translate=False)
+        translated = self._extract_text(data).strip()
+        if not translated:
+            raise LLMError("input translation returned empty text")
+        self._translation_cache[text] = translated
+        return translated
+
+    def _prepare_messages(self, messages: List[dict]) -> List[dict]:
+        """Translate older non-English user turns before sending context."""
+        if not self.translate_input:
+            return messages
+        prepared = []
+        for message in messages:
+            if message.get("role") == "user" and isinstance(message.get("content"), str):
+                item = dict(message)
+                item["content"] = self._translate_input(item["content"])
+                prepared.append(item)
+            else:
+                prepared.append(message)
+        return prepared
+
+    @staticmethod
+    def _tool_content(value) -> str:
+        return json.dumps(value, ensure_ascii=False, default=str)
+
+    def _invoke_tool(self, name: str, arguments) -> Any:
+        spec = self._tools.get(name)
+        if spec is None:
+            return f"unknown tool: {name}"
+        try:
+            if isinstance(arguments, str):
+                arguments = json.loads(arguments or "{}")
+            if not isinstance(arguments, dict):
+                raise ValueError("tool arguments must be an object")
+            return spec["function"](**arguments)
+        except Exception as exc:
+            return f"tool execution failed: {type(exc).__name__}: {exc}"
+
+    def _chat_with_tools(self, messages: List[dict]) -> str:
+        """執行模型工具循環，直到得到文本回答或達到上限。"""
+        tool_definitions = self._tool_definitions()
+        reasoning_parts = []
+        self.last_reasoning = ""
+        for _ in range(self.max_tool_steps):
+            data = self._post_data(messages, tool_definitions)
+            reasoning = self._extract_reasoning(data)
+            if reasoning:
+                reasoning_parts.append(reasoning)
+                self.last_reasoning = "\n".join(reasoning_parts)
+
+            if self.provider == "anthropic":
+                content = data.get("content")
+                blocks = content if isinstance(content, list) else []
+                tool_blocks = [
+                    block for block in blocks
+                    if isinstance(block, dict) and block.get("type") == "tool_use"
+                ]
+                if not tool_blocks:
+                    text = self._extract_text(data)
+                    messages.append({"role": "assistant", "content": text})
+                    return text
+
+                messages.append({"role": "assistant", "content": blocks})
+                results = []
+                for block in tool_blocks:
+                    result = self._invoke_tool(block.get("name", ""), block.get("input", {}))
+                    results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.get("id", ""),
+                        "content": self._tool_content(result),
+                    })
+                messages.append({"role": "user", "content": results})
+                continue
+
+            choice = (data.get("choices") or [{}])[0]
+            assistant = choice.get("message") or {}
+            tool_calls = assistant.get("tool_calls") or []
+            if not tool_calls:
+                text = self._extract_text(data)
+                messages.append({"role": "assistant", "content": text})
+                return text
+
+            assistant_message = {
+                "role": "assistant",
+                "content": assistant.get("content") or "",
+                "tool_calls": tool_calls,
+            }
+            # DeepSeek tool calls 需要把服務端返回的思考字段帶回下一輪。
+            if assistant.get("reasoning_content") is not None:
+                assistant_message["reasoning_content"] = assistant["reasoning_content"]
+            messages.append(assistant_message)
+            for call in tool_calls:
+                function = call.get("function") or {}
+                result = self._invoke_tool(
+                    function.get("name", ""),
+                    function.get("arguments", "{}"),
+                )
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call.get("id", ""),
+                    "name": function.get("name", ""),
+                    "content": self._tool_content(result),
+                })
+
+        return "tool loop reached max steps without a final response"
+
+    # ---------------- 對話 ----------------
+    def _save_context(self) -> None:
+        save_context(self.context_file, self.messages)
+
+    def chat(self, text: str) -> str:
+        """多輪對話：自動帶上之前的歷史。"""
+        with self._chat_lock:
+            text = self._translate_input(text)
+            self.last_task_id = new_task_id()
+            self.messages.append({"role": "user", "content": text})
+            self._save_context()
+            if self._tools:
+                reply = self._chat_with_tools(self.messages)
+                self._save_context()
+                return reply
+            reply = self._post(self.messages)
+            self.messages.append({"role": "assistant", "content": reply})
+            self._save_context()
+            return reply
+
+    def _run_async_chat(self, task_id: str, text: str) -> tuple[str, str]:
+        """在背景任務中執行一輪多輪對話。"""
+        with self._chat_lock:
+            text = self._translate_input(text)
+            self.messages.append({"role": "user", "content": text})
+            self._save_context()
+            if self._tools:
+                answer = self._chat_with_tools(self.messages)
+            else:
+                answer = self._post(self.messages)
+                self.messages.append({"role": "assistant", "content": answer})
+            self._save_context()
+            return answer, self.last_reasoning
+
+    def chat_async(self, text: str, callback: Optional[Callable[[str], Any]] = None) -> str:
+        """背景執行多輪對話，立即返回 task ID。"""
+        task_id = self._task_runner.submit(text, callback)
+        self.last_task_id = task_id
+        return task_id
+
+    def task_status(self, task_id: str) -> Optional[dict]:
+        """查詢異步任務狀態。"""
+        return self._task_runner.status(task_id)
+
+    def wait_task(self, task_id: str, timeout: Optional[float] = None) -> str:
+        """等待異步任務完成並返回固定格式的輸出。"""
+        return self._task_runner.wait(task_id, timeout)
+
+    def cancel_task(self, task_id: str) -> bool:
+        """取消尚未開始執行的異步任務。"""
+        return self._task_runner.cancel(task_id)
+
+    def close(self) -> None:
+        """關閉異步任務執行器。"""
+        self._task_runner.shutdown(wait=False)
+
+    def ask(self, text: str) -> str:
+        """單輪問答：不讀也不寫歷史（system 仍然生效）。"""
+        with self._chat_lock:
+            text = self._translate_input(text)
+            self.last_task_id = new_task_id()
+            msgs = [m for m in self.messages if m.get("role") == "system"]
+            msgs.append({"role": "user", "content": text})
+            if self._tools:
+                return self._chat_with_tools(msgs)
+            reply = self._post(msgs)
+            self.messages.append({"role": "user", "content": text})
+            self.messages.append({"role": "assistant", "content": reply})
+            self._save_context()
+            return reply
+
+    def reset(self):
+        """清空對話，只保留 system。"""
+        with self._chat_lock:
+            self.messages = [m.copy() for m in self._system_messages]
+            self._save_context()
+
+
+if __name__ == "__main__":
+    llm = Chat(system="You are a concise English assistant.", websocket_tools=True)
+    print(f"provider: {llm.provider}")
+    print(f"endpoint: {llm.endpoint}")
+    print(f"model   : {llm.model}")
+    print("type 'exit' to quit")
+    while True:
+        try:
+            q = input("you> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not q or q.lower() in ("exit", "quit"):
+            break
+        try:
+            task_id = llm.chat_async(q)
+            print(f"submitted TASK:{task_id}")
+        except LLMError as e:
+            print("error:", e)
