@@ -11,6 +11,9 @@ Non-English user input is translated to English before the model request; Englis
 |---|---|---|
 | Check/list WebSocket messages | `websocket_listen()` | Implemented; requires TeamServer |
 | Read local chat history | `local_chat_history(limit=100)` | Implemented; PostgreSQL only |
+| Find agents by stored GeoIP area | `local_agents_by_area(area, limit=100)` | Read-only PostgreSQL query across regular and Windows agents |
+| Find current online agents | `find_live_agents(host, timeout=10)` | Exact hostname match against WebSocket `agentList`/`winAgentList`; no PostgreSQL |
+| Inspect one current online agent | `inspect_live_agent_by_host(host, timeout=30)` | One bounded read-only inventory after exact live-host lookup |
 | List/read local files | `list_local_directory()`, `read_local_text_file()`, `local_file_info()` | Implemented |
 
 ## Implemented TeamServer wrappers

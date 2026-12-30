@@ -63,6 +63,8 @@ Example structure:
     "endpoint": "https://api.example.invalid/v1",
     "api_key": "CHANGE_ME",
     "model": "CHANGE_ME",
+    "provider": "openai",
+    "reasoning_level": "medium",
     "proxy": "",
     "translate_input": true
   },
@@ -70,6 +72,7 @@ Example structure:
     "endpoint": "http://127.0.0.1:11434/v1",
     "model": "CHANGE_ME",
     "api_key": "",
+    "reasoning_level": "medium",
     "timeout": 120,
     "max_tokens": 4096,
     "translate_input": true
@@ -83,6 +86,21 @@ Example structure:
   }
 }
 ```
+
+`reasoning_level` accepts `off`, `low`, `medium`, or `high`. For OpenAI-compatible
+providers it becomes `reasoning_effort`. For Anthropic, set `provider` to
+`anthropic`; the same level enables extended thinking with a provider-safe token
+budget. If `provider` is omitted, it is inferred from the endpoint URL.
+
+For API-key rotation, `LLM_API_KEY` overrides `ai.api_key` without changing the
+configuration file. Set it before starting the process and restart the listener.
+
+For chat-triggered Agent inspection, use the live WebSocket tools rather than
+the PostgreSQL history tool. `find_live_agents(host)` matches the current
+`agentList`/`winAgentList` snapshot, and `inspect_live_agent_by_host(host)`
+performs one bounded read-only inventory and returns the result for a final
+Chinese summary. `ai.max_tool_steps` controls the model tool-call budget; after
+the budget is reached the client makes one tool-free summarization request.
 
 Do not commit real passwords, cookies, API keys, private keys, TeamServer listener JSON, chat uploads, or runtime logs.
 

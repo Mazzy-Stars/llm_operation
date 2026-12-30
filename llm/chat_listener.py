@@ -49,10 +49,10 @@ class ChatAIListener:
     def _load_chat(self) -> None:
         if self.provider in {"local", "local_llm", "ollama"}:
             from llm.local_llm import LocalChat
-            self._chat = LocalChat(websocket_tools=True)
+            self._chat = LocalChat(websocket_tools=True, translate_input=False)
         else:
             from llm.llm import Chat
-            self._chat = Chat(websocket_tools=True)
+            self._chat = Chat(websocket_tools=True, translate_input=False)
 
     @staticmethod
     def _rows(message: object) -> list[dict]:
@@ -105,6 +105,7 @@ class ChatAIListener:
                 row = self._queue.get(timeout=0.5)
             except queue.Empty:
                 continue
+            sender = ""
             try:
                 sender = str(row.get("username") or "").strip()
                 prompt = self._prompt(str(row.get("message") or ""))
@@ -114,9 +115,28 @@ class ChatAIListener:
                 from webSocket.chat import send_chat
                 response = send_chat(self._reply_text(sender, answer))
                 if not isinstance(response, dict) or response.get("code") not in (200, "200"):
-                    print(f"[chat-ai listener] TeamServer reply failed: {response}")
+                    print(
+                        "[chat-ai listener] TeamServer reply failed: "
+                        f"{response!r}; ws={webSocket.state()}"
+                    )
+                elif response.get("data") in (None, ""):
+                    print(
+                        "[chat-ai listener] TeamServer accepted reply "
+                        f"without chat data: {response!r}"
+                    )
             except Exception as exc:
                 print(f"[chat-ai listener error] {type(exc).__name__}: {exc}")
+                # Do not leave the team chat waiting with only a terminal log.
+                # Keep the error short and avoid exposing provider credentials.
+                try:
+                    from webSocket.chat import send_chat
+                    detail = str(exc).split("api_key", 1)[0].strip()[:240]
+                    failure = detail or "the AI task failed before producing a response"
+                    response = send_chat(self._reply_text(sender, f"AI任务失败：{failure}"))
+                    if not isinstance(response, dict) or response.get("code") not in (200, "200"):
+                        print(f"[chat-ai listener] failure reply failed: {response!r}")
+                except Exception as reply_exc:
+                    print(f"[chat-ai listener] failure reply error: {type(reply_exc).__name__}: {reply_exc}")
             finally:
                 self._queue.task_done()
 

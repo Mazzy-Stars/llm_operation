@@ -10,7 +10,7 @@ from typing import Any, Callable, Optional
 
 from pgsql.servers import delete_server as delete_server_row
 from pgsql.servers import replace_servers, save_server, save_servers
-from webSocket.webSocket import messages, send, wait_for
+from webSocket.webSocket import message_count, messages, send, wait_for
 
 SERVER_RESPONSE_TIMEOUT = 30
 
@@ -40,7 +40,7 @@ def _server_items(message: object) -> list[dict]:
 
 def _message_count() -> int:
     try:
-        return len(messages())
+        return message_count()
     except Exception:
         return 0
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import time
 from typing import Any, Callable, Dict, Optional
 
 
@@ -43,6 +44,8 @@ def websocket_listen() -> Dict[str, Any]:
     return _redact_sensitive({
         "connected": connected,
         "state": ws.state(),
+        "live_agents": ws.live_agents(),
+        "live_agent_snapshot_ready": ws.live_agent_snapshot_ready(),
         "messages": ws.messages(limit=20),
     })
 
@@ -69,6 +72,150 @@ def local_chat_history(limit: int = 100) -> Dict[str, Any]:
     return {"ok": True, "source": "postgresql", "messages": _redact_sensitive(rows)}
 
 
+def local_agents_by_area(area: str, limit: int = 100) -> Dict[str, Any]:
+    """Read regular and Windows agents whose stored GeoIP area contains text."""
+    if not isinstance(area, str) or not area.strip():
+        return {"ok": False, "error": "area must be a non-empty string"}
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "limit must be an integer"}
+    if limit <= 0 or limit > 1000:
+        return {"ok": False, "error": "limit must be between 1 and 1000"}
+
+    needle = area.strip().casefold()
+    from pgsql.clients import list_clients
+    from pgsql.windows_clients import list_windows_clients
+
+    # Search by keyword, then retain only area matches because keyword search
+    # also covers host and IP fields.
+    regular = list_clients(keyword=area, limit=limit)
+    windows = list_windows_clients(keyword=area, limit=limit)
+    agents = []
+    for source, rows in (("clients", regular), ("windows_clients", windows)):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            row_area = str(row.get("area") or "")
+            if needle not in row_area.casefold():
+                continue
+            agents.append({
+                "source": source,
+                "uid": str(row.get("uid") or ""),
+                "username": str(row.get("username") or ""),
+                "host": str(row.get("host") or ""),
+                "os": str(row.get("os") or ""),
+                "area": row_area,
+                "external_ip": str(row.get("external_ip") or ""),
+                "local_ip": str(row.get("local_ip") or ""),
+                "online_time": str(row.get("online_time") or ""),
+                "server": str(row.get("server") or ""),
+            })
+    agents = agents[:limit]
+    return _redact_sensitive({
+        "ok": True,
+        "source": "postgresql",
+        "area": area.strip(),
+        "count": len(agents),
+        "agents": agents,
+    })
+
+
+def find_live_agents(host: str, timeout: int = 10) -> Dict[str, Any]:
+    """Find exact host matches in the current WebSocket agent snapshots."""
+    if not isinstance(host, str) or not host.strip():
+        return {"ok": False, "error": "host must be a non-empty string"}
+    try:
+        timeout = int(timeout)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "timeout must be an integer"}
+    if timeout <= 0 or timeout > 60:
+        return {"ok": False, "error": "timeout must be between 1 and 60 seconds"}
+
+    ws = _transport()
+    if not ws.is_connected() and not ws.start_teamserver_listener():
+        return {"ok": False, "source": "websocket_live_agent_list",
+                "error": "teamserver listener is not connected"}
+
+    wanted = host.strip().casefold()
+    if not ws.live_agent_snapshot_ready():
+        return {
+            "ok": False,
+            "source": "websocket_live_agent_list",
+            "host": host.strip(),
+            "error": "live agentList/winAgentList snapshot has not been received",
+        }
+    rows = []
+    for row in ws.live_agents():
+        if not isinstance(row, dict):
+            continue
+        row_host = str(row.get("host") or row.get("Host") or "").strip()
+        if row_host.casefold() != wanted:
+            continue
+        rows.append({
+            "source": row.get("source", "websocket_live_agent_list"),
+            "uid": str(row.get("uid") or row.get("Uid") or ""),
+            "username": str(row.get("username") or row.get("Username") or ""),
+            "host": row_host,
+            "os": str(row.get("os") or row.get("OS") or ""),
+            "external_ip": str(row.get("external_ip") or row.get("externalIp") or ""),
+            "local_ip": str(row.get("local_ip") or row.get("localIp") or ""),
+            "server": str(row.get("server") or row.get("Server") or ""),
+            "online_time": str(row.get("online_time") or row.get("onlineTime") or ""),
+        })
+    return {
+        "ok": True,
+        "source": "websocket_live_agent_list",
+        "host": host.strip(),
+        "count": len(rows),
+        "agents": rows,
+    }
+
+
+def _port_from_server(value: object) -> str:
+    import re
+
+    text = str(value or "").strip()
+    if text.isdigit():
+        return text
+    match = re.search(r":(\d+)(?:/.*)?$", text)
+    return match.group(1) if match else ""
+
+
+def inspect_live_agent_by_host(
+    host: str,
+    timeout: int = 30,
+) -> Dict[str, Any]:
+    """Find one live host and collect one bounded read-only inventory."""
+    found = find_live_agents(host, timeout=min(timeout, 60))
+    if not found.get("ok"):
+        return found
+    agents = found.get("agents") or []
+    if not agents:
+        return {
+            "ok": False,
+            "source": "websocket_live_agent_list",
+            "host": host,
+            "error": "no online agent with the exact host was found",
+        }
+    if len(agents) > 1:
+        return {
+            "ok": False,
+            "source": "websocket_live_agent_list",
+            "host": host,
+            "error": "multiple online agents have this host; use uid to disambiguate",
+            "agents": agents,
+        }
+    agent = agents[0]
+    inventory = collect_agent_inventory(
+        uid=agent["uid"],
+        os_hint=agent.get("os", ""),
+        port=_port_from_server(agent.get("server")),
+        timeout=timeout,
+    )
+    return {"ok": bool(inventory.get("ok")), "agent": agent, "inventory": inventory}
+
+
 def _ensure_listener():
     ws = _transport()
     if not ws.is_connected() and not ws.start_teamserver_listener():
@@ -88,6 +235,50 @@ def send_chat(message: str) -> Dict[str, Any]:
         "ok": isinstance(response, dict) and response.get("code") in (200, "200"),
         "response": response,
     })
+
+
+def online_teammates(timeout: int = 10) -> Dict[str, Any]:
+    """Return the count and usernames of currently online TeamServer users."""
+    try:
+        timeout = int(timeout)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "timeout must be an integer"}
+    if timeout <= 0 or timeout > 60:
+        return {"ok": False, "error": "timeout must be between 1 and 60 seconds"}
+    if _ensure_listener() is None:
+        return {"ok": False, "error": "teamserver listener is not connected"}
+    from webSocket.team import get_online_teammates
+    return _redact_sensitive(get_online_teammates(timeout=timeout))
+
+
+def get_whitelist(timeout: int = 10) -> Dict[str, Any]:
+    """Return the current TeamServer whitelist."""
+    try:
+        timeout = int(timeout)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "timeout must be an integer"}
+    if timeout <= 0 or timeout > 60:
+        return {"ok": False, "error": "timeout must be between 1 and 60 seconds"}
+    if _ensure_listener() is None:
+        return {"ok": False, "error": "teamserver listener is not connected"}
+    from webSocket.whitelist import get_whitelist as route_get_whitelist
+    return _redact_sensitive(route_get_whitelist(timeout=timeout))
+
+
+def save_whitelist(text: str, timeout: int = 10) -> Dict[str, Any]:
+    """Replace the TeamServer whitelist after explicit user intent."""
+    if not isinstance(text, str):
+        return {"ok": False, "error": "text must be a string"}
+    try:
+        timeout = int(timeout)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "timeout must be an integer"}
+    if timeout <= 0 or timeout > 60:
+        return {"ok": False, "error": "timeout must be between 1 and 60 seconds"}
+    if _ensure_listener() is None:
+        return {"ok": False, "error": "teamserver listener is not connected"}
+    from webSocket.whitelist import save_whitelist as route_save_whitelist
+    return _redact_sensitive(route_save_whitelist(text, timeout=timeout))
 
 
 def run_agent_command(
@@ -167,13 +358,17 @@ def collect_agent_inventory(
             from pgsql.windows_clients import get_windows_client
             row = get_windows_client(uid) or get_client(uid) or {}
             os_name = str(row.get("os") or "").strip().lower()
-            if not port:
-                from webSocket.index import get_port_by_uid
-                port = get_port_by_uid(uid)
         except Exception:
             os_name = ""
 
-    if os_name in {"win", "windows", "win32"}:
+    if not port:
+        try:
+            from webSocket.index import get_port_by_uid
+            port = get_port_by_uid(uid)
+        except Exception:
+            port = ""
+
+    if os_name in {"win", "windows", "win32"} or os_name.startswith("windows"):
         commands = [
             "systeminfo",
             "ipconfig /all",
@@ -181,7 +376,7 @@ def collect_agent_inventory(
             'powershell -NoProfile -Command "Get-CimInstance Win32_ComputerSystem | Select-Object Manufacturer,Model,TotalPhysicalMemory; Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors; Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM,DriverVersion"',
         ]
         detected_os = "windows"
-    elif os_name in {"linux", "unix"}:
+    elif os_name in {"linux", "unix"} or os_name.startswith("linux"):
         commands = [
             "uname -a; cat /etc/os-release 2>/dev/null; nproc 2>/dev/null; free -h 2>/dev/null; df -h 2>/dev/null",
             "ip addr 2>/dev/null || ifconfig 2>/dev/null",
@@ -189,7 +384,7 @@ def collect_agent_inventory(
             "lspci 2>/dev/null | grep -Ei 'vga|3d|display' || true",
         ]
         detected_os = "linux"
-    elif os_name in {"darwin", "mac", "macos"}:
+    elif os_name in {"darwin", "mac", "macos"} or os_name.startswith("macos"):
         commands = [
             "sw_vers; sysctl -n hw.model hw.ncpu hw.memsize",
             "ifconfig",
@@ -201,8 +396,10 @@ def collect_agent_inventory(
         return {"ok": False, "error": "os_hint is required when the Agent OS is unknown"}
 
     results = []
+    deadline = time.monotonic() + timeout
     for command in commands:
-        result = run_agent_command(uid=uid, cmd=command, port=port, timeout=timeout)
+        remaining = max(1, min(timeout, int(deadline - time.monotonic())))
+        result = run_agent_command(uid=uid, cmd=command, port=port, timeout=remaining)
         results.append({"cmd": command, **result})
         if not result.get("ok"):
             break
@@ -258,6 +455,33 @@ def register_websocket_tools(register: Callable[..., Any]) -> None:
          "required": [], "additionalProperties": False},
     )
     register(
+        "local_agents_by_area",
+        "Read-only PostgreSQL query: find regular and Windows agents whose stored GeoIP area contains the requested place name, such as 重庆. Use this when the user asks which agents/proxies are in a region; do not send a TeamServer command.",
+        local_agents_by_area,
+        {"type": "object", "properties": {
+            "area": {"type": "string", "description": "Place text to match in the stored area field"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100}},
+         "required": ["area"], "additionalProperties": False},
+    )
+    register(
+        "find_live_agents",
+        "Query only the current WebSocket agentList/winAgentList snapshot and find online agents whose host exactly matches the requested hostname. Do not query PostgreSQL history.",
+        find_live_agents,
+        {"type": "object", "properties": {
+            "host": {"type": "string", "description": "Exact live Agent hostname"},
+            "timeout": {"type": "integer", "minimum": 1, "maximum": 60, "default": 10}},
+         "required": ["host"], "additionalProperties": False},
+    )
+    register(
+        "inspect_live_agent_by_host",
+        "When the user asks to inspect a named online Agent, use this single read-only workflow: find the exact hostname in the live WebSocket agentList/winAgentList, collect one bounded inventory, then stop and summarize in the user's language. Do not send arbitrary extra commands or inspect PostgreSQL history.",
+        inspect_live_agent_by_host,
+        {"type": "object", "properties": {
+            "host": {"type": "string", "description": "Exact live Agent hostname"},
+            "timeout": {"type": "integer", "minimum": 1, "maximum": 120, "default": 30}},
+         "required": ["host"], "additionalProperties": False},
+    )
+    register(
         "websocket_send",
         "通過 teamserver WebSocket 發送 path/body 消息。只按用戶要求發送，不要自行猜測 path 或 body",
         websocket_send,
@@ -277,6 +501,31 @@ def register_websocket_tools(register: Callable[..., Any]) -> None:
         send_chat,
         {"type": "object", "properties": {"message": {"type": "string"}},
          "required": ["message"], "additionalProperties": False},
+    )
+    register(
+        "online_teammates",
+        "When the user asks how many TeamServer users are currently online, query the live TeamServer and return the exact count and usernames. Do not infer this from Agent counts or chat history.",
+        online_teammates,
+        {"type": "object", "properties": {
+            "timeout": {"type": "integer", "minimum": 1, "maximum": 60, "default": 10}},
+         "required": [], "additionalProperties": False},
+    )
+    register(
+        "get_whitelist",
+        "When the user asks to view the TeamServer whitelist, query the live TeamServer and return its entries.",
+        get_whitelist,
+        {"type": "object", "properties": {
+            "timeout": {"type": "integer", "minimum": 1, "maximum": 60, "default": 10}},
+         "required": [], "additionalProperties": False},
+    )
+    register(
+        "save_whitelist",
+        "Only when the user explicitly asks to replace the TeamServer whitelist. Send the exact text supplied by the user; do not invent entries.",
+        save_whitelist,
+        {"type": "object", "properties": {
+            "text": {"type": "string"},
+            "timeout": {"type": "integer", "minimum": 1, "maximum": 60, "default": 10}},
+         "required": ["text"], "additionalProperties": False},
     )
     register(
         "run_agent_command",

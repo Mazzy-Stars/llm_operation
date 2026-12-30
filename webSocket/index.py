@@ -6,7 +6,7 @@ import uuid
 
 from pgsql.clients import get_client
 from pgsql.windows_clients import get_windows_client
-from webSocket.webSocket import messages, send, wait_for
+from webSocket.webSocket import message_count, send, wait_for
 
 
 def _port_from_value(value):
@@ -87,7 +87,7 @@ def generate_agent_code(system, server_port, timeout=30):
     if missing:
         raise ValueError("server configuration fields are empty: " + ", ".join(missing))
 
-    since = len(messages())
+    since = message_count()
     send("agentcode", body)
     response = wait_for(
         "agentcode", timeout=timeout, since=since,
@@ -123,7 +123,7 @@ def send_task_and_get_result(uid, cmd, taskid="", port="", timeout=30, poll_inte
     if not taskid:
         raise ValueError("taskid is required")
 
-    send_since = len(messages())
+    send_since = message_count()
     send("msg", {"uid": uid, "msg": cmd, "taskid": taskid, "port": port})
     accepted = wait_for(
         "msg", timeout=timeout, since=send_since,
@@ -139,7 +139,7 @@ def send_task_and_get_result(uid, cmd, taskid="", port="", timeout=30, poll_inte
 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        result_since = len(messages())
+        result_since = message_count()
         send("getResults", {"uid": uid, "taskid": taskid})
         response = wait_for(
             "getResults",

@@ -12,7 +12,7 @@ from collections import deque
 from datetime import datetime
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 
 import websocket
 
@@ -29,6 +29,61 @@ _geo_reader = None
 _geo_reader_lock = threading.Lock()
 _message_listeners = []
 _message_listeners_lock = threading.RLock()
+_live_agents: Dict[str, dict] = {}
+_live_agents_lock = threading.RLock()
+_live_agent_snapshot_paths = set()
+
+
+def _agent_value(row: dict, *names: str) -> str:
+    for name in names:
+        value = row.get(name)
+        if value not in (None, ""):
+            return str(value).strip()
+    return ""
+
+
+def _update_live_agents(path: str, rows: List[dict]) -> None:
+    """Maintain a process-local snapshot of the latest live agent pushes."""
+    if path in {"agentList", "winAgentList"}:
+        with _live_agents_lock:
+            _live_agent_snapshot_paths.add(path)
+            if path == "agentList":
+                for key in [key for key, row in _live_agents.items()
+                            if row.get("source") == "agentList"]:
+                    _live_agents.pop(key, None)
+            else:
+                for key in [key for key, row in _live_agents.items()
+                            if row.get("source") == "winAgentList"]:
+                    _live_agents.pop(key, None)
+    with _live_agents_lock:
+        source = "winAgentList" if path in {"winAgentList", "updateWinIndex"} else "agentList"
+        for row in rows:
+            uid = _agent_value(row, "uid", "Uid", "UID")
+            if not uid:
+                continue
+            key = f"{source}:{uid}"
+            item = dict(_live_agents.get(key, {}))
+            item.update(row)
+            item["uid"] = uid
+            item["source"] = source
+            _live_agents[key] = item
+
+
+def live_agents() -> List[dict]:
+    """Return the latest agentList/winAgentList snapshot from this connection."""
+    with _live_agents_lock:
+        return [dict(row) for row in _live_agents.values()]
+
+
+def live_agent_snapshot_ready() -> bool:
+    with _live_agents_lock:
+        return bool(_live_agent_snapshot_paths)
+
+
+def clear_live_agents() -> None:
+    with _live_agents_lock:
+        _live_agents.clear()
+        _live_agent_snapshot_paths.clear()
 
 
 def _geo_reader_instance():
@@ -228,6 +283,7 @@ def _persist_agent_message(message) -> None:
 
     try:
         rows = _agent_items(message)
+        _update_live_agents(path, rows)
         if path == "agentList":
             from pgsql.clients import save_clients
             save_clients(rows)
@@ -526,7 +582,13 @@ class TerminalClient:
 
         with self._cond:
             while True:
-                for msg in list(self.messages)[since:]:
+                # ``since`` is an absolute received-message count.  Using the
+                # deque length here breaks once the bounded buffer evicts old
+                # messages: len(messages) stays at maxlen forever.
+                buffered = list(self.messages)
+                oldest_count = self.received - len(buffered)
+                start = max(0, since - oldest_count)
+                for msg in buffered[start:]:
                     if hit(msg):
                         return msg
 
@@ -752,6 +814,9 @@ def connect(config: Optional[dict] = None, *,
         raise RuntimeError("login failed, cannot connect")
 
     client = get_client()
+    # A new WebSocket connection must not expose an agent snapshot from the
+    # previous session as if those agents were still online.
+    clear_live_agents()
     client.url = url or f"{cfg.get('ws_scheme') or scheme}://{host}{path}"
     client.headers = {
         "User-Agent": cfg.get("user_agent", "Mozilla/5.0"),
@@ -813,7 +878,8 @@ def messages(limit: Optional[int] = None) -> List[object]:
 
 
 def message_count() -> int:
-    return len(get_client().messages)
+    """Return the absolute number of received frames, not deque length."""
+    return get_client().received
 
 
 def binary_frame_count() -> int:
@@ -862,6 +928,7 @@ def close() -> None:
     client = _client
     if client is not None:
         client.close()
+    clear_live_agents()
 
 
 atexit.register(close)

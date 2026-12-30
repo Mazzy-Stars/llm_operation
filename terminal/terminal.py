@@ -26,6 +26,8 @@ from .agent_commands import (
     insertKey, msg, sessions, windows_agents,
 )
 from .loot_commands import loots
+from .team_commands import online_teammates
+from .whitelist_commands import whitelist
 
 
 def show_help():
@@ -40,6 +42,8 @@ MENU: List[Tuple[str, str, Callable[..., object]]] = [
     ("del server", "stop and delete a server", delete_server_menu),
     ("logs", "show recent logs", show_logs),
     ("chat", "interactive chat", chat),
+    ("online users", "show online TeamServer users", online_teammates),
+    ("whitelist", "view and manage TeamServer whitelist", whitelist),
     ("pgsql", "database status", pgsql_status),
     ("ags", "list agents", agents),
     ("wags", "list Windows agents", windows_agents),

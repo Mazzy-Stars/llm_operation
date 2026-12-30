@@ -16,7 +16,7 @@ if str(_BASE_DIR) not in sys.path:
 
 from pgsql.chats import delete_chat as delete_chat_row
 from pgsql.chats import save_chat
-from webSocket.webSocket import messages, send, send_binary, wait_for
+from webSocket.webSocket import message_count, send, send_binary, wait_for
 
 
 # Match the frontend's one task ID reused for message deletion requests.
@@ -27,7 +27,7 @@ CHAT_RESPONSE_TIMEOUT = 10
 def _message_count() -> int:
     """取得發送前的消息數，避免命中緩衝區裡的舊響應。"""
     try:
-        return len(messages())
+        return message_count()
     except Exception:
         return 0
 
