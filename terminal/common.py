@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from pathlib import Path
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -27,6 +28,26 @@ except (ImportError, ModuleNotFoundError) as _websocket_error:
     ws = _UnavailableWebSocket()
 
 QUIT_WORDS = {"q", "quit", "exit"}
+_ACTIVE_PROMPT = ""
+_PROMPT_LOCK = threading.RLock()
+
+
+def read_prompt(prompt: str) -> str:
+    """Read input while exposing the active prompt to async console output."""
+    global _ACTIVE_PROMPT
+    with _PROMPT_LOCK:
+        _ACTIVE_PROMPT = str(prompt)
+    try:
+        return input(prompt)
+    finally:
+        with _PROMPT_LOCK:
+            _ACTIVE_PROMPT = ""
+
+
+def active_prompt() -> str:
+    """Return the prompt currently waiting for user input, if any."""
+    with _PROMPT_LOCK:
+        return _ACTIVE_PROMPT
 
 
 def clear_screen() -> None:

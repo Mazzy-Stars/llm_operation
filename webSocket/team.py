@@ -9,6 +9,7 @@ from webSocket.webSocket import message_count, send, wait_for
 
 
 ONLINE_TEAMMATES_TIMEOUT = 10
+ADD_TEAM_MEMBER_TIMEOUT = 10
 
 
 def _decode(value: Any) -> Any:
@@ -76,6 +77,39 @@ def get_online_teammates(timeout: int = ONLINE_TEAMMATES_TIMEOUT) -> dict:
         "ok": True,
         "count": len(users),
         "users": users,
+        "response": response,
+    }
+
+
+def add_team_member(username: str, password: str, timeout: int = ADD_TEAM_MEMBER_TIMEOUT) -> dict:
+    """Create a TeamServer user after the caller explicitly supplies credentials."""
+    username = str(username or "").strip()
+    password = str(password or "")
+    if not username or not password:
+        return {"ok": False, "error": "username and password are required"}
+    try:
+        timeout = int(timeout)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "timeout must be an integer"}
+    if timeout <= 0 or timeout > 60:
+        return {"ok": False, "error": "timeout must be between 1 and 60 seconds"}
+
+    since = message_count()
+    send("addteamment", {"username": username, "password": password})
+    response = wait_for(
+        "addteamment",
+        timeout=timeout,
+        since=since,
+        predicate=lambda item: (
+            isinstance(item, dict)
+            and item.get("path") == "addteamment"
+        ),
+    )
+    if not isinstance(response, dict):
+        return {"ok": False, "error": "add TeamServer user request timed out"}
+    return {
+        "ok": str(response.get("code", "")) == "200",
+        "message": response.get("message", ""),
         "response": response,
     }
 

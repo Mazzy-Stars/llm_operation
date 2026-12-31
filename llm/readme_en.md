@@ -5,13 +5,29 @@ TeamServer may be offline. Local PostgreSQL and local-file tools can still work 
 Only report a remote action as successful when the Python tool returns success.
 Non-English user input is translated to English before the model request; English input is unchanged.
 
+## Runtime progress output
+
+This reference is injected into the model system prompt; it is documentation, not executable Python. Tool calls are dispatched through `_invoke_tool()` in `llm/llm.py` and `llm/local_llm.py`. The terminal prints safe progress lines while the background task is running:
+
+```text
+[LLM] model tool loop step 1/4
+[LLM] translating user input before the model request
+[LLM] requesting model response (attempt 1/3)
+[LLM] calling Python tool: online_teammates (arguments: timeout)
+[LLM] Python tool completed: online_teammates
+[LLM] model response received
+```
+
+Only the tool name and argument names are printed. Argument values, passwords, API keys, cookies, and request bodies are never included in progress output. Tool failures print the tool name and exception type, then return the failure result to the model for summarization.
+
 ## Connection and local data
 
 | Capability | Python tool | Status |
 |---|---|---|
 | Check/list WebSocket messages | `websocket_listen()` | Implemented; requires TeamServer |
 | Read local chat history | `local_chat_history(limit=100)` | Implemented; PostgreSQL only |
-| Find agents by stored GeoIP area | `local_agents_by_area(area, limit=100)` | Read-only PostgreSQL query across regular and Windows agents |
+| Find online hosts by GeoIP area | `online_agents_by_area(area, limit=100)` | Read-only `conns`/listen snapshot query; accepts Chinese or English names, returns connection count and deduplicated host count |
+| Find agents by stored GeoIP area | `local_agents_by_area(area, limit=100)` | Read-only historical PostgreSQL query across regular and Windows agents; not an online-status query |
 | Find current online agents | `find_live_agents(host, timeout=10)` | Exact hostname match against WebSocket `agentList`/`winAgentList`; no PostgreSQL |
 | Inspect one current online agent | `inspect_live_agent_by_host(host, timeout=30)` | One bounded read-only inventory after exact live-host lookup |
 | List/read local files | `list_local_directory()`, `read_local_text_file()`, `local_file_info()` | Implemented |
@@ -23,6 +39,10 @@ Non-English user input is translated to English before the model request; Englis
 | `sendChat` | `send_chat(message)` | User must explicitly request sending |
 | `startServer` | `start_server(config_path)` | User must explicitly request; waits for response |
 | `delserver` | `delete_server(port, remark="")` | User must explicitly request; waits for response |
+| `addteamment` | `add_team_member(username, password)` | Terminal: `mserver` -> `addteamment`; hidden password prompt and explicit confirmation |
+| `onlineteamment` | `online_teammates(timeout=10)` | Read-only live TeamServer query |
+| `getWhitelist` | `get_whitelist(timeout=10)` | Read-only live TeamServer query |
+| `saveWhitelist` | `save_whitelist(text, timeout=10)` | Explicit replacement only; sends exact supplied text |
 | Generic route | `websocket_send(path, body)` | Escape hatch only; do not guess path/body |
 | `msg` + `getResults` | `run_agent_command(uid, cmd, port="", timeout=30)` | Implemented LLM tool; sends once, polls the same `uid` + generated `taskid`, and returns the agent result. User must explicitly request the command. |
 | Read-only Agent inventory | `collect_agent_inventory(uid, os_hint="", port="", timeout=30)` | Use when the user asks to inspect an Agent or says to send commands and check the output. Runs bounded OS, hardware, network, GPU, and runtime checks. |
@@ -63,17 +83,31 @@ A heartbeat or an online status proves only that the Agent is connected. It is n
 | `delete_local_path(..., confirm="CONFIRM")` | Requires exact user confirmation |
 | `move_local_path(..., confirm="CONFIRM")` | Requires exact user confirmation |
 
-## Not implemented wrappers
+## Terminal-only TeamServer wrappers
 
-The following TeamServer APIs do not yet have dedicated safe Python wrappers. Do not call them as if implemented:
+These routes have Python wrappers but are not automatic LLM tools. Do not
+claim they are unavailable; if the user explicitly asks for one, direct them
+to the documented terminal/session command rather than guessing a raw route:
 
-`insertKey`, `delInfo`, `delIndex`, `delShellInnet`, `changeMsh`, `change`, `change_pro`,
-`getMsg`, `getMsgMap`, `delMsgGet`, `delMsgMap`, `getFileList`, `getFileCache`, `delFileList`,
-`downloadlog`, `downloadChatFile`, `download_loot`, `delete_loot`, `changeResponseHead`,
-`insertPlugin`, `delPlugin`, `getNetdata`, `deleteChat`, `onlineteamment`, `addteamment`,
-`getWhitelist`, `saveWhitelist`, `cleanup`, `uploadFile`, `chatFile`, `upload_end`.
+`insertKey`, `delInfo`, `delIndex`, `changeMsh`, `change`, `change_pro`,
+`getMsg`, `getMsgMap`, `delMsgGet`, `delMsgMap`, `getFileList`, `getFileCache`,
+`delFileList`, `download_loot`, `delete_loot`, `deleteChat`, `cleanup`,
+`uploadFile`, `chatFile`, `upload_end`.
 
-For these, answer: `This API is not implemented in the Python wrapper yet.` Do not use `websocket_send` to guess a mutation flow.
+Do not use `websocket_send` to guess a mutation flow. Only use a named Python
+tool or the documented terminal/session command.
+
+For a question such as "which online hosts are in 重庆", call
+`online_agents_by_area({"area": "重庆"})`. This is a read-only query over the
+current `conns`/listen snapshot, not the historical `clients` tables. The tool
+normalizes common Chinese and English GeoIP names such as `重庆` and
+`Chongqing`, reports `connection_count` for matching UIDs, and reports
+`host_count` plus grouped `hosts` so duplicate connections are not counted as
+separate machines.
+
+The `insertPlugin` and `delPlugin` routes are implemented as explicit terminal operations under `mserver`; they are not registered as automatic LLM mutation tools. Use the terminal syntax documented in the project README and require explicit user intent before either mutation.
+
+`downloadChatFile` is available inside the interactive `chat` branch, and `downloadlog` is available inside the `mserver` branch. Both use a validated offset/chunkSize text-plus-binary download flow and write the completed file locally; they are terminal operations, not automatic LLM tools.
 
 ## Rules
 

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from pgsql.servers import delete_server as delete_server_row
-from pgsql.servers import replace_servers, save_server, save_servers
+from pgsql.servers import find_by_port, replace_servers, save_server, save_servers, update_server
 from webSocket.webSocket import message_count, messages, send, wait_for
 
 SERVER_RESPONSE_TIMEOUT = 30
@@ -106,6 +106,49 @@ def delete_server(port: str, remark: str = "", taskid: str = "", timeout: int = 
                      and str(item.get("port", port)) == port)
     if isinstance(response, dict) and response.get("code") == 200:
         delete_server_row(port, remark)
+    return response
+
+
+def change_response_head(
+    port: str,
+    response_head: str,
+    timeout: int = SERVER_RESPONSE_TIMEOUT,
+):
+    """Update one listener's response-header JSON using the frontend route."""
+    port = str(port or "").strip()
+    if not port:
+        raise ValueError("port is required")
+    response_head = str(response_head or "").strip()
+    if response_head:
+        try:
+            parsed = json.loads(response_head)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"response header is not valid JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("response header must be a JSON object")
+
+    since = _message_count()
+    send("changeResponseHead", {"port": port, "response_head": response_head})
+    response = _wait(
+        "changeResponseHead",
+        since,
+        timeout,
+        lambda item: (
+            isinstance(item, dict)
+            and item.get("path") == "changeResponseHead"
+            and (
+                str(item.get("code", "")) != "200"
+                or str(item.get("port", "")) == port
+            )
+        ),
+    )
+    if response is None:
+        raise TimeoutError(f"timeout waiting for changeResponseHead: port={port}")
+    if str(response.get("code", "")) != "200" or str(response.get("port", "")) != port:
+        raise RuntimeError(response.get("message", "changeResponseHead failed"))
+
+    for row in find_by_port(port):
+        update_server(port, row.get("remark", ""), response_head=response_head)
     return response
 
 

@@ -18,16 +18,15 @@ if __package__ in (None, ""):
         sys.path.remove(_SCRIPT_DIR)
     __package__ = "terminal"
 
-from .common import QUIT_WORDS, clear_screen, ws
-from .server_commands import delete_server_menu, generate_agent_code_menu, open_server, show_servers
-from .chat_commands import chat, chat_file, delete_chat_record, llm_handler_server, pgsql_status, show_logs
+from .common import QUIT_WORDS, clear_screen, read_prompt, ws
+from .server_commands import generate_agent_code_menu, manager_server
+from .chat_commands import chat_file, delete_chat_record, llm_handler_server, pgsql_status
 from .agent_commands import (
     agent_info, agents, conns, delete_agents, delete_conns, delete_loots,
     insertKey, msg, sessions, windows_agents,
 )
 from .loot_commands import loots
-from .team_commands import online_teammates
-from .whitelist_commands import whitelist
+
 
 
 def show_help():
@@ -36,14 +35,8 @@ def show_help():
 
 
 MENU: List[Tuple[str, str, Callable[..., object]]] = [
-    ("start server", "start the teamserver server", open_server),
+    ("mserver", "manage TeamServer servers and users", manager_server),
     ("llm", "run the LLM handler teamserver", llm_handler_server),
-    ("servers", "list configured servers", show_servers),
-    ("del server", "stop and delete a server", delete_server_menu),
-    ("logs", "show recent logs", show_logs),
-    ("chat", "interactive chat", chat),
-    ("online users", "show online TeamServer users", online_teammates),
-    ("whitelist", "view and manage TeamServer whitelist", whitelist),
     ("pgsql", "database status", pgsql_status),
     ("ags", "list agents", agents),
     ("wags", "list Windows agents", windows_agents),
@@ -137,7 +130,7 @@ def main() -> int:
     show_menu()
     while True:
         try:
-            raw = input("\n[llm operation] >>> ")
+            raw = read_prompt("\n[llm operation] >>> ")
         except (EOFError, KeyboardInterrupt):
             print("\nbye")
             return 0

@@ -32,6 +32,7 @@ class ChatAIListener:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._chat: Any = None
+        self._progress_sender = ""
 
     def start(self) -> "ChatAIListener":
         if self._thread and self._thread.is_alive():
@@ -49,10 +50,18 @@ class ChatAIListener:
     def _load_chat(self) -> None:
         if self.provider in {"local", "local_llm", "ollama"}:
             from llm.local_llm import LocalChat
-            self._chat = LocalChat(websocket_tools=True, translate_input=False)
+            self._chat = LocalChat(
+                websocket_tools=True,
+                translate_input=False,
+                progress_callback=self._on_llm_progress,
+            )
         else:
             from llm.llm import Chat
-            self._chat = Chat(websocket_tools=True, translate_input=False)
+            self._chat = Chat(
+                websocket_tools=True,
+                translate_input=False,
+                progress_callback=self._on_llm_progress,
+            )
 
     @staticmethod
     def _rows(message: object) -> list[dict]:
@@ -99,6 +108,26 @@ class ChatAIListener:
             return f"@{sender} {answer}"
         return answer
 
+    def _send_chat_line(self, text: str) -> None:
+        """Send a short status line without allowing it to break the LLM task."""
+        from webSocket.chat import send_chat
+
+        line = str(text or "").strip()
+        if not line:
+            return
+        response = send_chat(self._reply_text(self._progress_sender, line))
+        if not isinstance(response, dict) or response.get("code") not in (200, "200"):
+            print(f"[chat-ai listener] status reply failed: {response!r}")
+
+    def _on_llm_progress(self, line: str) -> None:
+        """Mirror safe LLM progress into the current TeamServer chat."""
+        try:
+            self._send_chat_line(line)
+        except Exception as exc:
+            # Progress is best-effort; never turn a status-send failure into an
+            # LLM failure or expose request data in the terminal output.
+            print(f"[chat-ai listener] status reply error: {type(exc).__name__}: {exc}")
+
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
@@ -111,6 +140,10 @@ class ChatAIListener:
                 prompt = self._prompt(str(row.get("message") or ""))
                 if not prompt:
                     prompt = "Please acknowledge this mention and ask for a task."
+                self._progress_sender = sender
+                self._send_chat_line(
+                    "[LLM] background task is running; model and Python-tool progress will appear here"
+                )
                 answer = self._chat.ask(prompt)
                 from webSocket.chat import send_chat
                 response = send_chat(self._reply_text(sender, answer))
@@ -138,6 +171,7 @@ class ChatAIListener:
                 except Exception as reply_exc:
                     print(f"[chat-ai listener] failure reply error: {type(reply_exc).__name__}: {reply_exc}")
             finally:
+                self._progress_sender = ""
                 self._queue.task_done()
 
 

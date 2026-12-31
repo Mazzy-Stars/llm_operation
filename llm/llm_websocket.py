@@ -65,6 +65,39 @@ def websocket_send(path: str, body: Optional[dict] = None) -> Dict[str, Any]:
     })
 
 
+def get_agent_message_echo(uid: str, timeout: int = 6) -> Dict[str, Any]:
+    """Fetch one Agent's request/result queues for read-only AI analysis."""
+    uid = str(uid or "").strip()
+    if not uid:
+        return {"ok": False, "error": "uid must be a non-empty string"}
+    try:
+        timeout = int(timeout)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "timeout must be an integer"}
+    if timeout <= 0 or timeout > 60:
+        return {"ok": False, "error": "timeout must be between 1 and 60"}
+
+    from webSocket.conn import get_message_queues
+
+    result = get_message_queues(uid, timeout=timeout)
+    messages = result.get("messages") if isinstance(result, dict) else []
+    echoes = result.get("results") if isinstance(result, dict) else []
+    if not isinstance(messages, list):
+        messages = []
+    if not isinstance(echoes, list):
+        echoes = []
+    return _redact_sensitive({
+        "ok": bool(result.get("ok")) if isinstance(result, dict) else False,
+        "source": "teamserver_getMsg_getMsgMap",
+        "uid": uid,
+        "message_count": len(messages),
+        "echo_count": len(echoes),
+        "messages": messages,
+        "echoes": echoes,
+        "error": result.get("error") if isinstance(result, dict) else "invalid queue response",
+    })
+
+
 def local_chat_history(limit: int = 100) -> Dict[str, Any]:
     """TeamServer 离线时读取本地 PostgreSQL 聊天历史。"""
     from pgsql.chats import list_chats
@@ -73,7 +106,7 @@ def local_chat_history(limit: int = 100) -> Dict[str, Any]:
 
 
 def local_agents_by_area(area: str, limit: int = 100) -> Dict[str, Any]:
-    """Read regular and Windows agents whose stored GeoIP area contains text."""
+    """Read historical Agent inventory rows whose stored GeoIP area matches."""
     if not isinstance(area, str) or not area.strip():
         return {"ok": False, "error": "area must be a non-empty string"}
     try:
@@ -83,21 +116,19 @@ def local_agents_by_area(area: str, limit: int = 100) -> Dict[str, Any]:
     if limit <= 0 or limit > 1000:
         return {"ok": False, "error": "limit must be between 1 and 1000"}
 
-    needle = area.strip().casefold()
+    needles = _area_needles(area)
     from pgsql.clients import list_clients
     from pgsql.windows_clients import list_windows_clients
 
-    # Search by keyword, then retain only area matches because keyword search
-    # also covers host and IP fields.
-    regular = list_clients(keyword=area, limit=limit)
-    windows = list_windows_clients(keyword=area, limit=limit)
+    regular = list_clients(limit=1000)
+    windows = list_windows_clients(limit=1000)
     agents = []
     for source, rows in (("clients", regular), ("windows_clients", windows)):
         for row in rows:
             if not isinstance(row, dict):
                 continue
             row_area = str(row.get("area") or "")
-            if needle not in row_area.casefold():
+            if not any(needle in row_area.casefold() for needle in needles):
                 continue
             agents.append({
                 "source": source,
@@ -118,6 +149,93 @@ def local_agents_by_area(area: str, limit: int = 100) -> Dict[str, Any]:
         "area": area.strip(),
         "count": len(agents),
         "agents": agents,
+    })
+
+
+_AREA_ALIASES = {
+    "重庆": "chongqing",
+    "重庆市": "chongqing",
+    "chongqing": "chongqing",
+    "cq": "chongqing",
+    "浙江": "zhejiang",
+    "浙江省": "zhejiang",
+    "zhejiang": "zhejiang",
+    "广东": "guangdong",
+    "广东省": "guangdong",
+    "guangdong": "guangdong",
+}
+
+
+def _area_needles(area: str) -> set[str]:
+    """Return Chinese/English aliases for a GeoIP area query."""
+    text = str(area or "").strip().casefold()
+    if not text:
+        return set()
+    canonical = _AREA_ALIASES.get(text, text)
+    aliases = {text, canonical}
+    for key, value in _AREA_ALIASES.items():
+        if value == canonical:
+            aliases.add(key.casefold())
+    return aliases
+
+
+def online_agents_by_area(area: str, limit: int = 100) -> Dict[str, Any]:
+    """Find current connection records by Chinese or English GeoIP area name.
+
+    The connection table is the online/listen snapshot source. Results include
+    both connection count and host count so repeated UIDs are not mistaken for
+    distinct machines.
+    """
+    if not isinstance(area, str) or not area.strip():
+        return {"ok": False, "error": "area must be a non-empty string"}
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "limit must be an integer"}
+    if limit <= 0 or limit > 1000:
+        return {"ok": False, "error": "limit must be between 1 and 1000"}
+
+    from pgsql.conns import list_conns
+
+    needles = _area_needles(area)
+    rows = list_conns(limit=1000)
+    matched = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        row_area = str(row.get("area") or "")
+        normalized = row_area.casefold()
+        if not any(needle in normalized for needle in needles):
+            continue
+        matched.append({
+            "uid": str(row.get("uid") or ""),
+            "host": str(row.get("host") or ""),
+            "shell_ip": str(row.get("shell_ip") or ""),
+            "online_time": str(row.get("online_time") or ""),
+            "area": row_area,
+        })
+        if len(matched) >= limit:
+            break
+
+    grouped: dict[str, dict] = {}
+    for row in matched:
+        host = row["host"] or row["uid"] or "(unknown)"
+        group = grouped.setdefault(host, {"host": host, "connections": []})
+        group["connections"].append(row)
+    hosts = list(grouped.values())
+    for host in hosts:
+        host["connection_count"] = len(host["connections"])
+
+    return _redact_sensitive({
+        "ok": True,
+        "source": "postgresql_conns_online_snapshot",
+        "area": area.strip(),
+        "matched_aliases": sorted(needles),
+        "count": len(matched),
+        "connection_count": len(matched),
+        "host_count": len(hosts),
+        "hosts": hosts,
+        "connections": matched,
     })
 
 
@@ -456,10 +574,19 @@ def register_websocket_tools(register: Callable[..., Any]) -> None:
     )
     register(
         "local_agents_by_area",
-        "Read-only PostgreSQL query: find regular and Windows agents whose stored GeoIP area contains the requested place name, such as 重庆. Use this when the user asks which agents/proxies are in a region; do not send a TeamServer command.",
+        "Read-only historical PostgreSQL inventory query. Use only when the user asks about stored Agent history, not which hosts are online now. For online regional hosts, use online_agents_by_area.",
         local_agents_by_area,
         {"type": "object", "properties": {
             "area": {"type": "string", "description": "Place text to match in the stored area field"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100}},
+         "required": ["area"], "additionalProperties": False},
+    )
+    register(
+        "online_agents_by_area",
+        "Read-only query of the current online/listen connection snapshot. Use this for questions such as which online hosts are in 重庆 or Chongqing. It accepts Chinese and English GeoIP names, returns connection_count, deduplicated host_count, hosts, and exact connection records. Do not use historical Agent inventory for an online question.",
+        online_agents_by_area,
+        {"type": "object", "properties": {
+            "area": {"type": "string", "description": "Chinese or English region name, for example 重庆 or Chongqing"},
             "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100}},
          "required": ["area"], "additionalProperties": False},
     )
@@ -480,6 +607,15 @@ def register_websocket_tools(register: Callable[..., Any]) -> None:
             "host": {"type": "string", "description": "Exact live Agent hostname"},
             "timeout": {"type": "integer", "minimum": 1, "maximum": 120, "default": 30}},
          "required": ["host"], "additionalProperties": False},
+    )
+    register(
+        "get_agent_message_echo",
+        "Read-only Agent queue analysis. Fetch the exact getMsg and getMsgMap queues for the supplied Agent UID, then analyze the returned command messages and Agent echo results. Do not invent a UID or send a command.",
+        get_agent_message_echo,
+        {"type": "object", "properties": {
+            "uid": {"type": "string", "description": "Exact Agent UID"},
+            "timeout": {"type": "integer", "minimum": 1, "maximum": 60, "default": 6}},
+         "required": ["uid"], "additionalProperties": False},
     )
     register(
         "websocket_send",

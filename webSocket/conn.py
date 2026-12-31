@@ -3,6 +3,7 @@
 import re
 import sys
 import uuid
+import json
 from pathlib import Path
 
 _BASE_DIR = Path(__file__).resolve().parent.parent
@@ -173,3 +174,77 @@ def get_msgs(uid, timeout=6):
     # 服務端回的是 {"code": 404, "message": "no messages found"}
     return {"ok": False, "messages": [],
             "code": msg.get("code"), "error": msg.get("message", "unknown")}
+
+
+def _decode_queue_data(value):
+    """Unwrap JSON strings and nested data objects returned by TeamServer."""
+    while isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except (TypeError, json.JSONDecodeError):
+            break
+        if decoded == value:
+            break
+        value = decoded
+    while isinstance(value, dict) and "data" in value:
+        value = value["data"]
+        while isinstance(value, str):
+            try:
+                decoded = json.loads(value)
+            except (TypeError, json.JSONDecodeError):
+                break
+            if decoded == value:
+                break
+            value = decoded
+    return value
+
+
+def _get_queue(uid, path, timeout):
+    """Fetch one agent queue and require its matching successful response."""
+    from webSocket.webSocket import message_count, wait_for
+
+    uid = str(uid)
+    since = message_count()
+    send(path, {"uid": uid})
+    response = wait_for(
+        path,
+        timeout=timeout,
+        since=since,
+        predicate=lambda msg: (
+            isinstance(msg, dict)
+            and msg.get("path") == path
+            and str(msg.get("uid", "")) == uid
+        ),
+    )
+    if not isinstance(response, dict):
+        return {"ok": False, "path": path, "items": [], "error": "timeout"}
+    if response.get("code") not in (200, "200"):
+        return {
+            "ok": False,
+            "path": path,
+            "items": [],
+            "code": response.get("code"),
+            "error": response.get("message", "request failed"),
+            "raw": response,
+        }
+    data = _decode_queue_data(response.get("data", []))
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        data = []
+    return {"ok": True, "path": path, "items": data, "raw": response}
+
+
+def get_message_queues(uid, timeout=6):
+    """Fetch the frontend-equivalent request and result queues for an agent."""
+    uid = str(uid)
+    msg_queue = _get_queue(uid, "getMsg", timeout)
+    result_queue = _get_queue(uid, "getMsgMap", timeout)
+    return {
+        "ok": bool(msg_queue["ok"] and result_queue["ok"]),
+        "uid": uid,
+        "messages": msg_queue["items"],
+        "results": result_queue["items"],
+        "message_queue": msg_queue,
+        "result_queue": result_queue,
+    }

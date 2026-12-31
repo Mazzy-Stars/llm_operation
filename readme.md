@@ -129,11 +129,7 @@ The terminal menu includes:
 
 | Command | Purpose | Availability |
 |---|---|---|
-| `start server` | Start a TeamServer listener from a JSON file | TeamServer |
-| `servers` | List locally stored listener records | PostgreSQL |
-| `del server` | Stop and remove a listener | TeamServer |
-| `logs` | Show local logs | PostgreSQL |
-| `chat` | Show local chat history; send chat when online | PostgreSQL / TeamServer |
+| `mserver` | Open the TeamServer server-management submenu | Local |
 | `pgsql` | Show PostgreSQL status and tables | PostgreSQL |
 | `ags` | List regular agents | PostgreSQL |
 | `wags` | List Windows agents | PostgreSQL |
@@ -148,6 +144,52 @@ The terminal menu includes:
 | `cfile` | Upload a chat file | TeamServer |
 | `help` | Display the menu | Local |
 | `q` / `quit` | Exit | Local |
+
+### Manage TeamServer servers and users
+
+```text
+mserver
+```
+
+The `mserver` submenu keeps server administration out of the main menu:
+
+| Subcommand | Purpose |
+|---|---|
+| `start server` | Start a TeamServer listener from a JSON configuration file |
+| `servers` | View stored server records |
+| `download config` | Export a stored server record to a local JSON file |
+| `addteamment` | Add a TeamServer user through the `addteamment` route |
+| `chat` | Open TeamServer team chat and local chat history | PostgreSQL / TeamServer |
+| `logs` | Show recent TeamServer logs | PostgreSQL |
+| `online users` | Show online TeamServer users | TeamServer |
+| `whitelist` | View and manage the TeamServer whitelist | TeamServer |
+| `downloadlog` | Download the TeamServer log | TeamServer |
+| `change head` | Change a listener response-header JSON through `changeResponseHead` | TeamServer |
+| `plugin` | Insert a TeamServer plugin | TeamServer |
+| `delplugin` | Delete a TeamServer plugin | TeamServer |
+| `del server` | Stop and delete a TeamServer listener |
+
+The `addteamment` flow reads the password with a hidden prompt, asks for explicit confirmation, sends `{username, password}` to `addteamment`, and reports success only after the matching response is received. `add team user` is accepted as a readable alias. The `chat` option shows local PostgreSQL history first, then enables TeamServer sending when the connection is available.
+
+Inside the `chat` branch, download an attachment with:
+
+```text
+downloadChatFile <filename> [output-path]
+```
+
+The client follows the frontend's offset/chunkSize protocol, receives each binary frame, validates the declared offsets and sizes, and atomically writes the completed file. `download file <filename> [output-path]` is accepted as a readable alias.
+
+To modify a listener response header from `mserver`, use:
+
+```text
+change head <port> '<json-object>'
+clear head <port>
+```
+
+For example, `change head 8088 '{"Cache-Control":"no-cache"}'`. The client
+validates that the value is a JSON object, sends the frontend
+`changeResponseHead` payload, waits for the matching port and `code=200`, then
+updates the local server record.
 
 ### Send a command and wait for its result
 
@@ -169,6 +211,24 @@ Or enter `sessions` and provide the UID when prompted. The session prompt is:
 [ <uid> ] shell >>>
 ```
 
+Inside a `sessions <uid>` session, use `netdata` (or `show netdata`) to request
+the Agent's internal/network data. The command follows the frontend
+`getNetdata` route and sends `{"uid": "<uid>"}`; the response is displayed as
+`target` and `shell_innet` rows.
+
+To delete one target shown by the network-data view, use one of:
+
+```text
+delnet <target>
+delShellInnet <target>
+delete net <target>
+del net <target>
+```
+
+The client asks for confirmation, sends `{"uid": "<uid>", "target": "<target>",
+"taskid": "<taskid>"}` to `delShellInnet`, and reports success only after the
+response matches the UID, target, task ID, and `code=200`.
+
 Each line is sent using the same message format as the frontend terminal:
 
 ```json
@@ -176,6 +236,45 @@ Each line is sent using the same message format as the frontend terminal:
 ```
 
 The client sends this as the TeamServer `msg` body, then polls `getResults` with the same UID and task ID. Type `quit`, `exit`, or `q` to return to the main menu.
+
+Inside the session, `msglist` fetches and prints both frontend message queues:
+
+- `getMsg` -> request message queue.
+- `getMsgMap` -> result message queue.
+
+The queue requests include the session UID, require a matching successful response, and do not treat a generic buffered message as the result.
+
+Additional session commands mirror the frontend Agent/file operations:
+
+```text
+filecache
+delfile <index>
+delrequest <index>
+delresult <index>
+reorder <source-index> <position>
+ports <target> <range> <delay>
+friends <target> <range> <delay>
+getfile <path> <split-size>
+loadfile <name> <split-size>
+rename <path> <new-name>
+settime <path> <datetime>
+delay <seconds>
+jitter <value>
+version <version>
+agent <feature> <args...>
+```
+
+`cleanup` is also available in the session menu, but it is a confirmed,
+global TeamServer runtime-memory cleanup and does not target the selected UID.
+
+Inside the LLM menu, these local commands do not consume a model request:
+
+```text
+show llm
+switch llm <exact-model-id>
+```
+
+`show llm` requests the configured provider's `/models` endpoint. `switch llm` validates the exact ID against that response, updates the active `Chat` instance, and refreshes the prompt shown for subsequent requests. It does not rewrite `config.json`; restart the program to return to the configured model.
 
 ### Generate implant source
 
@@ -215,6 +314,8 @@ When a TeamServer chat message mentions the current TeamServer login user, the b
 The listener starts automatically during `python main.py`, after TeamServer login and WebSocket connection succeed, and remains active while the main menu is running. On startup, it also sends `You can mention @<login-username> to assign me a task.` to the team chat. If TeamServer login or WebSocket connection fails, the application stays in offline mode and this listener is unavailable.
 
 The startup announcement is sent whenever TeamServer login and the WebSocket connection succeed. The listener itself is enabled by default when `ai_listener` is omitted; set `"enabled": false` to disable task processing. The mention target always comes from the main TeamServer login username in `config.json`; it is not a fixed `@ai` token. Set `allowed_users` to a list of exact TeamServer usernames to restrict who can trigger tasks; an empty list allows all authenticated chat users. Messages sent by the current login user are ignored to prevent reply loops.
+
+While a mentioned task is running, the listener sends safe progress messages to the same team chat, including the tool-loop step, model request/retry state, and Python-tool start/completion/failure. These messages contain only status text, tool names, argument names, step counts, retry counts, and exception types; request bodies, argument values, credentials, and model reasoning are not sent to the chat. The final answer is posted after the progress messages.
 
 ### Input language
 
@@ -277,6 +378,10 @@ The following routes have dedicated Python support or are used by implemented fl
 sendChat
 startServer
 delserver
+addteamment
+onlineteamment
+getWhitelist
+saveWhitelist
 msg + getResults
 agentcode
 ```
@@ -288,6 +393,7 @@ insertKey
 delInfo
 delIndex
 getMsg
+getMsgMap
 chatFile
 ```
 
@@ -301,31 +407,29 @@ The following features do not yet have complete dedicated Python wrappers and sh
 changeMsh
 change
 change_pro
-getMsgMap
 delMsgGet
 delMsgMap
 getFileList
 getFileCache
 delFileList
-downloadlog
-downloadChatFile
 download_loot
 delete_loot
-changeResponseHead
-insertPlugin
-delPlugin
-getNetdata
 send_del* synchronization
-onlineteamment
-addteamment
-getWhitelist
-saveWhitelist
 cleanup
 uploadFile
 upload_end
 ```
 
 Binary upload and download routes require a text/binary frame state machine and are not equivalent to ordinary JSON requests.
+
+TeamServer plugin management is available under the `mserver` submenu:
+
+```text
+mserver plugin <serverremark> <codeword> <quoted-go-code> <parameter1> [parameter2 ...] [--os win|linux|macos|android]
+mserver delplugin <codeword> <serverremark> [--os win|linux|macos|android]
+```
+
+The insert wrapper follows the frontend `insertPlugin` flow: `msg-1`, `msg-2`, and later placeholders are normalized to `msg1`, `msg2`, and wrapped in the generated Go `case` body. It waits for the matching TeamServer response before reporting success. Deletion requires an interactive confirmation and waits for the matching `delPlugin` response.
 
 ## Project layout
 

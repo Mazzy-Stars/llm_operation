@@ -331,7 +331,29 @@ def _print_session_help() -> None:
     print("Agent session commands:")
     print("  shell <command>                  Send a shell command and get the result")
     print("  msg <json-or-command>             Send a raw agent message and get the result")
+    print("  msglist                            Fetch request and result message queues")
+    print("  netdata                            Query the Agent internal/network data")
+    print("  delnet <target>                    Delete one Agent internal-network target")
+    print("  delShellInnet <target>             Delete one Agent internal-network target")
+    print("  delete net <target>                Delete one Agent internal-network target")
+    print("  filecache                          Fetch file history and current file list")
+    print("  delfile <index>                    Delete one file-history entry")
+    print("  delresult <index>                  Delete one result-message entry")
+    print("  delrequest <index>                 Delete one request-message entry")
+    print("  reorder <source-index> <position>  Reorder one request message")
+    print("  cleanup                            Clear TeamServer runtime memory (global)")
+    print("  agent <feature> <args...>          Run a documented Agent feature")
+    print("  ports <target> <range> <delay>     Run GET_PORTS")
+    print("  friends <target> <range> <delay>   Run GET_U_FRIENDS")
+    print("  getfile <path> <split-size>        Run GET_U_FILE")
+    print("  loadfile <name> <split-size>       Run LOAD_U_FILE")
+    print("  rename <path> <new-name>           Run CHANG_FILE_NAME")
+    print("  settime <path> <datetime>          Run CHANG_FILE_TIME")
+    print("  delay <seconds>                    Run GET_DELAY")
+    print("  jitter <value>                     Run GET_JITTER")
+    print("  version <version>                  Run SWITCH_VERSION")
     print("  show file                         Send LOOK_UP_FILE for the agent current_dir")
+    print("  show netdata                      Query the Agent internal/network data")
     print("  show plugin                       List the agent plugins and parameter details")
     print("  plugin <Remark> <p1,p2,...>      Validate parameters and send a plugin message")
     print("  help                              Show this help")
@@ -377,6 +399,219 @@ def _show_session_file(uid: str, row: dict) -> bool:
     )
     print(f"[*] LOOK_UP_FILE {current_dir}")
     return _send_session_message(uid, command)
+
+
+def _session_file_history(uid: str, argument: str = "") -> bool:
+    from webSocket.session import get_file_history
+
+    taskid = str(argument or "").strip()
+    try:
+        result = get_file_history(uid, taskid=taskid)
+    except Exception as exc:
+        print(f"[!] file history request failed: {type(exc).__name__}: {exc}")
+        return False
+    print("AGENT FILE HISTORY")
+    print("-" * 88)
+    cache = result.get("cache", [])
+    if cache:
+        for index, item in enumerate(cache):
+            print(f"[{index}] {item}")
+    else:
+        print("(empty cache)")
+    print("CURRENT FILE LIST")
+    print("-" * 88)
+    print(result.get("file_list") or "(empty)")
+    return True
+
+
+def _delete_session_file(uid: str, argument: str) -> bool:
+    from webSocket.session import delete_file_history
+
+    index = str(argument or "").strip()
+    if not index.isdigit():
+        print("usage: delfile <index>")
+        return False
+    if input(f"Delete file-history entry {index}? [y/N]: ").strip().lower() not in {"y", "yes"}:
+        print("[!] file-history delete cancelled")
+        return False
+    try:
+        delete_file_history(uid, index)
+    except Exception as exc:
+        print(f"[!] file-history delete failed: {type(exc).__name__}: {exc}")
+        return False
+    print(f"[+] file-history entry deleted: {index}")
+    return True
+
+
+def _delete_session_result(uid: str, argument: str) -> bool:
+    from webSocket.session import delete_message_result
+
+    index = str(argument or "").strip()
+    if not index.isdigit():
+        print("usage: delresult <index>")
+        return False
+    if input(f"Delete result-message entry {index}? [y/N]: ").strip().lower() not in {"y", "yes"}:
+        print("[!] result-message delete cancelled")
+        return False
+    try:
+        delete_message_result(uid, index)
+    except Exception as exc:
+        print(f"[!] result-message delete failed: {type(exc).__name__}: {exc}")
+        return False
+    print(f"[+] result-message entry deleted: {index}")
+    return True
+
+
+def _delete_session_request(uid: str, argument: str) -> bool:
+    from webSocket.session import delete_message_request
+
+    index = str(argument or "").strip()
+    if not index.isdigit():
+        print("usage: delrequest <index>")
+        return False
+    if input(f"Delete request-message entry {index}? [y/N]: ").strip().lower() not in {"y", "yes"}:
+        print("[!] request-message delete cancelled")
+        return False
+    try:
+        delete_message_request(uid, index)
+    except Exception as exc:
+        print(f"[!] request-message delete failed: {type(exc).__name__}: {exc}")
+        return False
+    print(f"[+] request-message entry deleted: {index}")
+    return True
+
+
+def _cleanup_session_memory() -> bool:
+    from webSocket.session import cleanup_memory
+
+    if input("Clear TeamServer runtime memory globally? [y/N]: ").strip().lower() not in {"y", "yes"}:
+        print("[!] cleanup cancelled")
+        return False
+    try:
+        cleanup_memory()
+    except Exception as exc:
+        print(f"[!] cleanup failed: {type(exc).__name__}: {exc}")
+        return False
+    print("[+] cleanup request sent")
+    return True
+
+
+def _reorder_session_message(uid: str, argument: str) -> bool:
+    from webSocket.session import reorder_message
+
+    parts = str(argument or "").split()
+    if len(parts) != 2 or not all(item.isdigit() for item in parts):
+        print("usage: reorder <source-index> <position>")
+        return False
+    try:
+        reorder_message(uid, parts[0], parts[1])
+    except Exception as exc:
+        print(f"[!] message reorder failed: {type(exc).__name__}: {exc}")
+        return False
+    print(f"[+] message reordered: {parts[0]} -> {parts[1]}")
+    return True
+
+
+def _run_session_agent_feature(uid: str, argument: str) -> bool:
+    from webSocket.session import run_agent_feature
+
+    parts = str(argument or "").split()
+    if not parts:
+        print("usage: agent <feature> <args...>")
+        return False
+    try:
+        result = run_agent_feature(uid, parts[0], parts[1:])
+    except Exception as exc:
+        print(f"[!] Agent feature failed: {type(exc).__name__}: {exc}")
+        return False
+    _print_session_result(result.get("result"))
+    return True
+
+
+def _show_session_netdata(uid: str) -> bool:
+    """Fetch and display the Agent network data through getNetdata."""
+    from webSocket.net import get_net_data
+
+    try:
+        result = get_net_data(uid)
+    except Exception as exc:
+        print(f"[!] network data request failed: {type(exc).__name__}: {exc}")
+        return False
+
+    rows = result.get("data", [])
+    print("AGENT NETWORK DATA")
+    print("-" * 88)
+    if not rows:
+        print("(empty)")
+        return True
+    for index, item in enumerate(rows, 1):
+        if not isinstance(item, dict):
+            print(f"[{index}] {item}")
+            continue
+        target = str(item.get("target") or "").strip() or "-"
+        innet = item.get("shell_innet")
+        if isinstance(innet, list):
+            innet_text = ", ".join(str(value) for value in innet if value not in (None, "")) or "-"
+        else:
+            innet_text = str(innet or "-")
+        print(f"[{index}] target={target}  shell_innet={innet_text}")
+    print("-" * 88)
+    return True
+
+
+def _delete_session_netdata(uid: str, argument: str) -> bool:
+    """Delete one target from the Agent network-data view."""
+    target = str(argument or "").strip()
+    if not target:
+        print("usage: delnet <target>")
+        return False
+    if input(f"Delete network target {target}? [y/N]: ").strip().lower() not in {"y", "yes"}:
+        print("[!] network target delete cancelled")
+        return False
+    from webSocket.net import delete_shell_innet
+
+    try:
+        response = delete_shell_innet(uid, target)
+    except Exception as exc:
+        print(f"[!] network target delete failed: {type(exc).__name__}: {exc}")
+        return False
+    print(f"[+] network target deleted: {response.get('target', target)}")
+    return True
+
+
+def _show_session_message_queues(uid: str) -> bool:
+    """Fetch and print both queues used by the frontend message dialog."""
+    from webSocket.conn import get_message_queues
+
+    try:
+        result = get_message_queues(uid)
+    except Exception as exc:
+        print(f"[!] message queue request failed: {type(exc).__name__}: {exc}")
+        return False
+
+    print("REQUEST MESSAGE QUEUE")
+    print("-" * 88)
+    messages = result.get("messages", [])
+    if messages:
+        for index, item in enumerate(messages):
+            print(f"[{index}] {item}")
+    else:
+        print("(empty)")
+    print("RESULT MESSAGE QUEUE")
+    print("-" * 88)
+    results = result.get("results", [])
+    if results:
+        for index, item in enumerate(results):
+            print(f"[{index}] {item}")
+    else:
+        print("(empty)")
+    if not result.get("ok"):
+        print("[!] one or more queue requests failed")
+        for key in ("message_queue", "result_queue"):
+            queue = result.get(key, {})
+            if not queue.get("ok"):
+                print(f"    {queue.get('path', key)}: {queue.get('error', 'request failed')}")
+    return bool(result.get("ok"))
 
 
 def _show_session_plugins(row: dict) -> bool:
@@ -530,6 +765,48 @@ def sessions(uid: str = "") -> bool:
             _show_session_file(uid, _session_agent(uid) or row)
         elif command == "show" and argument.lower() == "plugin":
             _show_session_plugins(_session_agent(uid) or row)
+        elif command == "netdata" and not argument:
+            _show_session_netdata(uid)
+        elif command == "show" and argument.lower() == "netdata":
+            _show_session_netdata(uid)
+        elif command == "delnet":
+            _delete_session_netdata(uid, argument)
+        elif command == "delshellinnet":
+            _delete_session_netdata(uid, argument)
+        elif command == "delete" and argument.lower().startswith("net "):
+            _delete_session_netdata(uid, argument[4:].strip())
+        elif command == "del" and argument.lower().startswith("net "):
+            _delete_session_netdata(uid, argument[4:].strip())
+        elif command == "msglist" and not argument:
+            _show_session_message_queues(uid)
+        elif command == "filecache":
+            _session_file_history(uid, argument)
+        elif command == "delfile":
+            _delete_session_file(uid, argument)
+        elif command == "delresult":
+            _delete_session_result(uid, argument)
+        elif command in {"delrequest", "delmsgget"}:
+            _delete_session_request(uid, argument)
+        elif command == "reorder":
+            _reorder_session_message(uid, argument)
+        elif command == "cleanup":
+            _cleanup_session_memory()
+        elif command == "agent":
+            _run_session_agent_feature(uid, argument)
+        elif command in {"ports", "friends"}:
+            feature = "GET_PORTS" if command == "ports" else "GET_U_FRIENDS"
+            _run_session_agent_feature(uid, f"{feature} {argument}")
+        elif command in {"getfile", "loadfile", "rename", "settime", "delay", "jitter", "version"}:
+            feature = {
+                "getfile": "GET_U_FILE",
+                "loadfile": "LOAD_U_FILE",
+                "rename": "CHANG_FILE_NAME",
+                "settime": "CHANG_FILE_TIME",
+                "delay": "GET_DELAY",
+                "jitter": "GET_JITTER",
+                "version": "SWITCH_VERSION",
+            }[command]
+            _run_session_agent_feature(uid, f"{feature} {argument}")
         elif command == "plugin":
             _send_session_plugin(uid, row, argument)
         else:

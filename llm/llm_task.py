@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import uuid
+from contextlib import contextmanager
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 
-TASK_BORDER = "=" * 40
+# Keep submitted, running, and completed task output visually consistent.
+TASK_BORDER = "-" * 79
 _CONTEXT_LOCK = threading.RLock()
+_SENSITIVE_PROGRESS_VALUE = re.compile(
+    r"(?i)\b(api[_ -]?key|token|password|passwd|secret|cookie|authorization|bearer)"
+    r"\b\s*[:=]\s*[^\s,;]+"
+)
 
 
 def load_context(path: Path) -> list[dict]:
@@ -38,16 +45,35 @@ def save_context(path: Path, messages: list[dict]) -> None:
         temporary.replace(path)
 
 
+@contextmanager
+def context_lock():
+    """Serialize read/modify/write operations across Chat instances."""
+    with _CONTEXT_LOCK:
+        yield
+
+
 def new_task_id() -> str:
     """生成短且可讀的任務 ID。"""
     return uuid.uuid4().hex[:10]
+
+
+def safe_progress_question(text: str, limit: int = 240) -> str:
+    """Keep the visible question useful while masking common credential values."""
+    question = " ".join(str(text or "").split())
+    question = _SENSITIVE_PROGRESS_VALUE.sub(
+        lambda match: f"{match.group(1)}=[REDACTED]",
+        question,
+    )
+    if len(question) > limit:
+        return question[: max(0, limit - 3)] + "..."
+    return question
 
 
 def format_task_output(task_id: str, answer: Any, reasoning: str = "", question: str = "") -> str:
     """將任務 ID、原始問題和模型結果包成固定格式。"""
     lines = [TASK_BORDER, f"TASK:{task_id}"]
     if question:
-        lines.append(f"question > {question}")
+        lines.append(f"question > {safe_progress_question(question)}")
     if reasoning:
         lines.append(f"thought > {reasoning}")
     lines.append(str(answer))
@@ -67,7 +93,8 @@ class AsyncTaskRunner:
         self._lock = threading.RLock()
         self._tasks: Dict[str, dict] = {}
 
-    def submit(self, text: str, callback: Optional[Callable[[str], Any]] = None) -> str:
+    def submit(self, text: str, callback: Optional[Callable[[str], Any]] = None,
+               on_submit: Optional[Callable[[str, str], Any]] = None) -> str:
         """提交背景任務，立即返回 task ID，不等待模型返回。"""
         task_id = new_task_id()
         with self._lock:
@@ -79,6 +106,8 @@ class AsyncTaskRunner:
                 "error": None,
                 "future": None,
             }
+            if on_submit is not None:
+                on_submit(task_id, str(text))
             # 持鎖提交，避免背景線程先完成而調用方還拿不到 Future。
             future = self._executor.submit(self._run, task_id, str(text), callback)
             self._tasks[task_id]["future"] = future
@@ -92,7 +121,11 @@ class AsyncTaskRunner:
             answer, reasoning = self._worker(task_id, text)
             output = format_task_output(task_id, answer, reasoning, text)
         except Exception as exc:
-            output = format_task_output(task_id, f"error: {type(exc).__name__}: {exc}")
+            output = format_task_output(
+                task_id,
+                f"error: {type(exc).__name__}: {exc}",
+                question=text,
+            )
             with self._lock:
                 self._tasks[task_id]["status"] = "failed"
                 self._tasks[task_id]["error"] = f"{type(exc).__name__}: {exc}"

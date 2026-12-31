@@ -1,20 +1,108 @@
 """Chat, log, and PostgreSQL menu commands."""
 from __future__ import annotations
 
+import shlex
 import threading
+from pathlib import Path
 
-from .common import _ensure_listener
+from llm.llm_task import TASK_BORDER, safe_progress_question
+
+from .common import _ensure_listener, active_prompt, read_prompt
 
 _LLM_OUTPUT_LOCK = threading.RLock()
+_TASK_BORDER = TASK_BORDER
+_ACTIVE_TASK_ID = ""
+_TASK_BOX_OPEN = False
 
-def _print_llm_task_output(output: str, prompt: str) -> None:
-    """將後台 LLM 結果換行輸出，並重新打印輸入提示符。"""
+
+def _read_llm_input(prompt: str) -> str:
+    """Keep the LLM menu input on the shared terminal prompt registry."""
+    return read_prompt(prompt)
+
+
+def _print_llm_progress(message: str) -> None:
+    """Print progress inside the currently open task box."""
     with _LLM_OUTPUT_LOCK:
-        print()
-        print()
-        print(output)
-        print()
-        print(prompt, end="", flush=True)
+        print(str(message).strip())
+
+
+def _print_llm_task_output(output: str) -> None:
+    """Complete the open task box with the model result."""
+    global _ACTIVE_TASK_ID, _TASK_BOX_OPEN
+    visible_lines = [
+        line for line in str(output).splitlines()
+        if not line.startswith(("question > ", "TASK:"))
+    ]
+    if visible_lines and visible_lines[0] == _TASK_BORDER:
+        visible_lines.pop(0)
+    if visible_lines and visible_lines[-1] == _TASK_BORDER:
+        visible_lines.pop()
+    with _LLM_OUTPUT_LOCK:
+        for line in visible_lines:
+            print(line)
+        print(_TASK_BORDER)
+        _ACTIVE_TASK_ID = ""
+        _TASK_BOX_OPEN = False
+
+
+def _print_llm_task_submitted(task_id: str, question: str) -> None:
+    """Open one box before the worker can emit any progress."""
+    global _ACTIVE_TASK_ID, _TASK_BOX_OPEN
+    question = safe_progress_question(question)
+    with _LLM_OUTPUT_LOCK:
+        _ACTIVE_TASK_ID = str(task_id)
+        _TASK_BOX_OPEN = True
+        print(_TASK_BORDER)
+        print(f"submitted TASK:{task_id} | question: {question}")
+        print("[LLM] background task is running; model and Python-tool progress will appear here")
+
+
+def _show_llm_models(llm) -> None:
+    """Display models returned by the configured provider API."""
+    try:
+        models = llm.list_models()
+    except Exception as exc:
+        print(f"  model list error: {type(exc).__name__}: {exc}")
+        return
+
+    print()
+    print(f"available models ({len(models)})")
+    print(f"endpoint: {llm._models_endpoint()}")
+    print("-" * 72)
+    if not models:
+        print("  no models returned")
+    else:
+        for index, model in enumerate(models, 1):
+            owner = f"  [{model['owned_by']}]" if model.get("owned_by") else ""
+            marker = "  <current>" if model.get("id") == llm.model else ""
+            print(f"  {index:03}  {model['id']}{owner}{marker}")
+    print("-" * 72)
+    print("switch command: switch llm <exact-model-id>")
+    print("switch alias: switch <exact-model-id>")
+
+
+def _switch_llm_model(llm, model_name: str) -> bool:
+    """Validate a model against the provider list and switch future requests."""
+    model_name = model_name.strip()
+    if not model_name:
+        print("usage: switch llm <exact-model-id>")
+        return False
+    try:
+        models = llm.list_models()
+    except Exception as exc:
+        print(f"  model list error: {type(exc).__name__}: {exc}")
+        return False
+
+    available = {str(item.get("id")) for item in models}
+    if model_name not in available:
+        print(f"  model not found: {model_name}")
+        print("  use 'show llm' to view the exact available model IDs")
+        return False
+
+    old_model = llm.model
+    llm.model = model_name
+    print(f"[+] model switched: {old_model} -> {llm.model}")
+    return True
 
 
 def llm_handler_server():
@@ -25,6 +113,7 @@ def llm_handler_server():
         llm = Chat(
             system=DEFAULT_SYSTEM_PROMPT,
             websocket_tools=True,
+            progress_callback=_print_llm_progress,
         )
     except Exception as e:
         print(f"  LLM init error: {type(e).__name__}: {e}")
@@ -32,11 +121,11 @@ def llm_handler_server():
 
     prompt = f"[{llm.model}] >>> "
     print(f"chatting with model: {llm.model}")
-    print("type 'quit' to return to the main menu")
+    print("type 'show llm' to list models; type 'switch llm <model-id>' to switch; type 'quit' to return")
     print()
     while True:
         try:
-            text = input(prompt).strip()
+            text = _read_llm_input(prompt).strip()
         except (EOFError, KeyboardInterrupt):
             print("\nreturn to main menu")
             return
@@ -44,15 +133,28 @@ def llm_handler_server():
         if text.lower() == "quit":
             print("return to main menu")
             return
+        if text.lower() in {"show llm", "show lmm"}:
+            _show_llm_models(llm)
+            continue
+        if text.lower().startswith("switch llm"):
+            _switch_llm_model(llm, text[len("switch llm"):])
+            prompt = f"[{llm.model}] >>> "
+            continue
+        if text.lower() == "switch" or text.lower().startswith("switch "):
+            _switch_llm_model(llm, text[len("switch"):])
+            prompt = f"[{llm.model}] >>> "
+            continue
         if not text:
             continue
 
         try:
             task_id = llm.chat_async(
                 text,
-                callback=lambda output: _print_llm_task_output(output, prompt),
+                callback=_print_llm_task_output,
+                on_submit=_print_llm_task_submitted,
             )
-            print(f"submitted TASK:{task_id} | question: {text}")
+            # Keep the next prompt below the completed task box.
+            llm.wait_task(task_id)
         except LLMError as e:
             print(f"  LLM error: {e}")
         except Exception as e:
@@ -126,6 +228,7 @@ def chat():
 
     from webSocket.chat import send_chat
 
+    print("type 'downloadChatFile <filename> [output-path]' to download an attachment")
     print("type 'quit' to return to the main menu")
     while True:
         try:
@@ -138,6 +241,13 @@ def chat():
             return
         if not text:
             continue
+        if text.lower().startswith("downloadchatfile") or text.lower().startswith("download file"):
+            if text.lower().startswith("downloadchatfile"):
+                arguments = text[len("downloadChatFile"):].strip()
+            else:
+                arguments = text[len("download file"):].strip()
+            download_chat_file(arguments)
+            continue
         try:
             response = send_chat(text)
             if isinstance(response, dict) and response.get("code") == 200:
@@ -147,6 +257,37 @@ def chat():
                 print(f"[!] chat failed: {message}")
         except Exception as exc:
             print(f"[!] chat error: {type(exc).__name__}: {exc}")
+
+
+def download_chat_file(arguments: str = "") -> bool:
+    """Download a chat attachment using ``downloadChatFile``."""
+    try:
+        values = shlex.split(str(arguments or ""))
+    except ValueError as exc:
+        print(f"[!] invalid download arguments: {exc}")
+        return False
+    if not values:
+        values = [input("chat attachment filename: ").strip()]
+    if not values[0]:
+        print("[!] filename is required")
+        return False
+    if len(values) > 2:
+        print("Usage: downloadChatFile <filename> [output-path]")
+        return False
+    filename = values[0]
+    output_path = Path(values[1]).expanduser() if len(values) == 2 else None
+    if not _ensure_listener():
+        print("[!] WebSocket is not connected")
+        return False
+    from webSocket.download import download_chat_file as route_download_chat_file
+
+    try:
+        result = route_download_chat_file(filename, output_path=output_path)
+    except Exception as exc:
+        print(f"[!] chat file download error: {type(exc).__name__}: {exc}")
+        return False
+    print(f"[+] chat file downloaded: {result['output_path']} ({result['size']} bytes)")
+    return True
 
 
 def delete_chat_record(chatid: str = "") -> bool:
