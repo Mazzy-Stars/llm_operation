@@ -8,6 +8,7 @@ Mutating operations and command execution require the exact confirmation value
 from __future__ import annotations
 
 import mimetypes
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -18,6 +19,9 @@ MAX_TEXT_CHARS = 120_000
 MAX_DIRECTORY_ITEMS = 500
 _TEXT_ENCODINGS = ("utf-8", "utf-8-sig", "gb18030", "cp1252")
 CONFIRMATION = "CONFIRM"
+PROJECT_ROOT = Path(r"C:\Users\Administrator\Desktop\project")
+RECON_SKILL_PATH = PROJECT_ROOT / "SKILL.md"
+RECON_SCRIPT_PATH = PROJECT_ROOT / "scripts" / "recon.ps1"
 
 
 def _path(value: str) -> Path:
@@ -105,6 +109,13 @@ def read_local_text_file(path: str, max_chars: int = MAX_TEXT_CHARS) -> Dict[str
     }
 
 
+def read_recon_pipeline_files() -> Dict[str, Any]:
+    """Read the local recon instructions and script together."""
+    skill = read_local_text_file(str(RECON_SKILL_PATH))
+    script = read_local_text_file(str(RECON_SCRIPT_PATH))
+    return {"ok": bool(skill.get("ok")) and bool(script.get("ok")), "skill": skill, "script": script}
+
+
 def upload_local_chat_file(path: str) -> Dict[str, Any]:
     """Upload a user-requested local file through the teamserver chat route."""
     target = _path(path)
@@ -144,6 +155,53 @@ def execute_local_command(command: str, cwd: str = ".", timeout: int = 30,
         return {"ok": False, "error": "command timed out", "stdout": exc.stdout or "", "stderr": exc.stderr or ""}
     return {"ok": result.returncode == 0, "returncode": result.returncode,
             "cwd": str(workdir), "stdout": result.stdout, "stderr": result.stderr}
+
+
+def run_recon_pipeline(
+    domain: str,
+    wordlist_dir: str,
+    out_dir: str = "",
+    full_ports: bool = False,
+    skip_active: bool = False,
+    skip_dirs: bool = False,
+    skip_exposure: bool = False,
+    timeout: int = 300,
+    confirm: str = "",
+) -> Dict[str, Any]:
+    """Run the fixed local PowerShell recon script after confirmation."""
+    _confirmed(confirm)
+    if not isinstance(domain, str) or not domain.strip():
+        return {"ok": False, "error": "domain must be a non-empty string"}
+    if not isinstance(wordlist_dir, str) or not wordlist_dir.strip():
+        return {"ok": False, "error": "wordlist_dir must be a non-empty string"}
+    domain = domain.strip().lower().rstrip(".")
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", domain):
+        return {"ok": False, "error": "domain format is invalid"}
+    words = Path(wordlist_dir.strip()).expanduser()
+    if not words.is_dir():
+        return {"ok": False, "error": "wordlist_dir is not a directory", "wordlist_dir": str(words)}
+    output = (Path(out_dir.strip()).expanduser()
+              if isinstance(out_dir, str) and out_dir.strip()
+              else PROJECT_ROOT / "recon" / domain)
+    command = [
+        "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+        str(RECON_SCRIPT_PATH), "-Domain", domain, "-WordlistDir", str(words),
+        "-OutDir", str(output),
+    ]
+    for enabled, flag in ((full_ports, "-FullPorts"), (skip_active, "-SkipActive"),
+                          (skip_dirs, "-SkipDirs"), (skip_exposure, "-SkipExposure")):
+        if enabled:
+            command.append(flag)
+    try:
+        result = subprocess.run(
+            command, cwd=str(PROJECT_ROOT), shell=False, capture_output=True,
+            text=True, errors="replace", timeout=max(1, min(int(timeout), 1800)),
+        )
+    except subprocess.TimeoutExpired as exc:
+        return {"ok": False, "error": "recon command timed out", "stdout": exc.stdout or "", "stderr": exc.stderr or "", "out_dir": str(output)}
+    return {"ok": result.returncode == 0, "returncode": result.returncode,
+            "stdout": result.stdout, "stderr": result.stderr, "out_dir": str(output),
+            "script": str(RECON_SCRIPT_PATH)}
 
 
 def write_local_text_file(path: str, content: str, confirm: str = "") -> Dict[str, Any]:
@@ -220,6 +278,12 @@ def register_local_file_tools(register: Callable[..., Any]) -> None:
         },
     )
     register(
+        "read_recon_pipeline_files",
+        "Read the fixed local files C:\\Users\\Administrator\\Desktop\\project\\SKILL.md and scripts\\recon.ps1 together before executing the local recon workflow. These are local to the AI process, not TeamServer Agent files.",
+        read_recon_pipeline_files,
+        {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+    )
+    register(
         "upload_local_chat_file",
         "仅在用户明确要求时，把指定的本地文件上传到 teamserver 聊天；不会执行命令或修改本地文件",
         upload_local_chat_file,
@@ -238,6 +302,18 @@ def register_local_file_tools(register: Callable[..., Any]) -> None:
             "command": {"type": "string"}, "cwd": {"type": "string"},
             "timeout": {"type": "integer"}, "confirm": {"type": "string"}},
          "required": ["command", "confirm"], "additionalProperties": False},
+    )
+    register(
+        "run_recon_pipeline",
+        "Run the fixed local scripts\\recon.ps1 through PowerShell. Read read_recon_pipeline_files first, preserve the user-supplied domain and wordlist_dir, and require the exact user-provided confirm=CONFIRM. This local command may perform active authorized reconnaissance; never invent targets or confirmation.",
+        run_recon_pipeline,
+        {"type": "object", "properties": {
+            "domain": {"type": "string"}, "wordlist_dir": {"type": "string"},
+            "out_dir": {"type": "string"}, "full_ports": {"type": "boolean"},
+            "skip_active": {"type": "boolean"}, "skip_dirs": {"type": "boolean"},
+            "skip_exposure": {"type": "boolean"}, "timeout": {"type": "integer"},
+            "confirm": {"type": "string"}},
+         "required": ["domain", "wordlist_dir", "confirm"], "additionalProperties": False},
     )
     register(
         "write_local_text_file",

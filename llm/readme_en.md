@@ -28,6 +28,9 @@ Only the tool name and argument names are printed. Argument values, passwords, A
 | Read local chat history | `local_chat_history(limit=100)` | Implemented; PostgreSQL only |
 | Find online hosts by GeoIP area | `online_agents_by_area(area, limit=100)` | Read-only `conns`/listen snapshot query; accepts Chinese or English names, returns connection count and deduplicated host count |
 | Group all online hosts by GeoIP area | `online_area_distribution(limit=1000)` | Read-only `conns`/listen snapshot query; returns every stored area, connection count, and deduplicated host count |
+| Read local recon files | `read_recon_pipeline_files()` | Reads the local `SKILL.md` and `scripts/recon.ps1` together; no TeamServer file access |
+| Run local recon script | `run_recon_pipeline(domain, wordlist_dir, confirm="CONFIRM")` | Runs the fixed local PowerShell script after exact confirmation |
+| Run one command on a named Agent | `run_agent_command_for_host(host, uid, cmd, port="", timeout=30)` | Validates the exact live host/UID pair before sending and polling `getResults` |
 | Find agents by stored GeoIP area | `local_agents_by_area(area, limit=100)` | Read-only historical PostgreSQL query across regular and Windows agents; not an online-status query |
 | Find current online agents | `find_live_agents(host, timeout=10)` | Exact hostname match against WebSocket `agentList`/`winAgentList`; no PostgreSQL |
 | Inspect one current online agent | `inspect_live_agent_by_host(host, timeout=30)` | One bounded read-only inventory after exact live-host lookup |
@@ -51,7 +54,21 @@ Only the tool name and argument names are printed. Argument values, passwords, A
 
 ## Agent command execution
 
-This section is authoritative for AI behavior. The registered LLM tools are `run_agent_command` and `collect_agent_inventory`; do not tell the user that `webSocket.index.send_task_and_get_result` is unavailable when these tools are present.
+This section is authoritative for AI behavior. The registered LLM tools are `run_agent_command`, `run_agent_command_for_host`, and `collect_agent_inventory`; do not tell the user that `webSocket.index.send_task_and_get_result` is unavailable when these tools are present.
+
+For a local recon request, call `read_recon_pipeline_files({})` first. It reads the
+fixed files on the machine running the AI process:
+`C:\\Users\\Administrator\\Desktop\\project\\SKILL.md` and
+`C:\\Users\\Administrator\\Desktop\\project\\scripts\\recon.ps1`.
+If the user supplies an exact domain and wordlist directory and explicitly confirms
+execution, call `run_recon_pipeline` with `confirm="CONFIRM"`; do not use
+`read_local_text_file` through TeamServer or invent a different script path.
+
+For a command on a named live Agent, call `run_agent_command_for_host` with the
+exact `host`, exact `uid`, and exact user-requested `cmd`. The wrapper verifies the
+host/UID pair against the live Agent snapshot, resolves the listener port when
+needed, sends one bounded command, and waits for non-empty `getResults`. If the
+pair is not found, stop and report that result.
 
 When the user explicitly asks to run a command on a known Agent, call:
 

@@ -514,6 +514,39 @@ def run_agent_command(
     return _redact_sensitive({"ok": True, "command": command_text, **result})
 
 
+def run_agent_command_for_host(
+    host: str,
+    uid: str,
+    cmd: str,
+    port: str = "",
+    timeout: int = 30,
+) -> Dict[str, Any]:
+    """Validate an exact live host/UID pair before sending one command."""
+    if not isinstance(host, str) or not host.strip():
+        return {"ok": False, "error": "host must be a non-empty string"}
+    if not isinstance(uid, str) or not uid.strip():
+        return {"ok": False, "error": "uid must be a non-empty string"}
+    try:
+        timeout = int(timeout)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "timeout must be an integer"}
+    found = find_live_agents(host.strip(), timeout=min(timeout, 60))
+    if not found.get("ok"):
+        return found
+    matches = [item for item in found.get("agents", [])
+               if str(item.get("uid") or "") == uid.strip()]
+    if not matches:
+        return {
+            "ok": False,
+            "host": host.strip(),
+            "uid": uid.strip(),
+            "error": "the exact host and uid pair was not found in the live Agent snapshot",
+            "matched_agents": found.get("agents", []),
+        }
+    resolved_port = str(port or "").strip() or _port_from_server(matches[0].get("server"))
+    return run_agent_command(uid=uid.strip(), cmd=cmd, port=resolved_port, timeout=timeout)
+
+
 def collect_agent_inventory(
     uid: str,
     os_hint: str = "",
@@ -746,6 +779,23 @@ def register_websocket_tools(register: Callable[..., Any]) -> None:
                 "timeout": {"type": "integer", "minimum": 1, "maximum": 300, "default": 30},
             },
             "required": ["uid", "cmd"],
+            "additionalProperties": False,
+        },
+    )
+    register(
+        "run_agent_command_for_host",
+        "Only when the user explicitly asks: find the exact live hostname and exact UID pair, verify they refer to the same current Agent, then send one requested command and wait for getResults. Never guess or substitute a UID, host, command, or port.",
+        run_agent_command_for_host,
+        {
+            "type": "object",
+            "properties": {
+                "host": {"type": "string", "description": "Exact live Agent hostname"},
+                "uid": {"type": "string", "description": "Exact Agent UID"},
+                "cmd": {"type": "string", "description": "Exact command requested by the user"},
+                "port": {"type": "string", "description": "Optional listener port"},
+                "timeout": {"type": "integer", "minimum": 1, "maximum": 300, "default": 30},
+            },
+            "required": ["host", "uid", "cmd"],
             "additionalProperties": False,
         },
     )
