@@ -27,6 +27,7 @@ Only the tool name and argument names are printed. Argument values, passwords, A
 | Check/list WebSocket messages | `websocket_listen()` | Implemented; requires TeamServer |
 | Read local chat history | `local_chat_history(limit=100)` | Implemented; PostgreSQL only |
 | Find online hosts by GeoIP area | `online_agents_by_area(area, limit=100)` | Read-only `conns`/listen snapshot query; accepts Chinese or English names, returns connection count and deduplicated host count |
+| Group all online hosts by GeoIP area | `online_area_distribution(limit=1000)` | Read-only `conns`/listen snapshot query; returns every stored area, connection count, and deduplicated host count |
 | Find agents by stored GeoIP area | `local_agents_by_area(area, limit=100)` | Read-only historical PostgreSQL query across regular and Windows agents; not an online-status query |
 | Find current online agents | `find_live_agents(host, timeout=10)` | Exact hostname match against WebSocket `agentList`/`winAgentList`; no PostgreSQL |
 | Inspect one current online agent | `inspect_live_agent_by_host(host, timeout=30)` | One bounded read-only inventory after exact live-host lookup |
@@ -104,6 +105,13 @@ normalizes common Chinese and English GeoIP names such as `重庆` and
 `Chongqing`, reports `connection_count` for matching UIDs, and reports
 `host_count` plus grouped `hosts` so duplicate connections are not counted as
 separate machines.
+
+For a question such as "which regions contain all online hosts" or "按地区统计
+全部在线主机", call `online_area_distribution({})` once. It groups the complete
+`conns`/listen snapshot by the stored GeoIP `area` field and returns every area,
+its `connection_count`, deduplicated `host_count`, and grouped host records. Do
+not infer a region from a hostname or IP address, and do not query one guessed
+region at a time.
 
 The `insertPlugin` and `delPlugin` routes are implemented as explicit terminal operations under `mserver`; they are not registered as automatic LLM mutation tools. Use the terminal syntax documented in the project README and require explicit user intent before either mutation.
 

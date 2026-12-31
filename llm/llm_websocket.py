@@ -239,6 +239,68 @@ def online_agents_by_area(area: str, limit: int = 100) -> Dict[str, Any]:
     })
 
 
+def online_area_distribution(limit: int = 1000) -> Dict[str, Any]:
+    """Group the current online/listen snapshot by stored GeoIP area."""
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "limit must be an integer"}
+    if limit <= 0 or limit > 5000:
+        return {"ok": False, "error": "limit must be between 1 and 5000"}
+
+    from pgsql.conns import list_conns
+
+    rows = list_conns(limit=limit + 1)
+    truncated = len(rows) > limit
+    rows = rows[:limit]
+    area_groups: dict[str, dict] = {}
+    all_hosts: set[str] = set()
+    connections = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        area = str(row.get("area") or "").strip() or "(unknown)"
+        uid = str(row.get("uid") or "")
+        host = str(row.get("host") or "").strip() or uid or "(unknown)"
+        connection = {
+            "uid": uid,
+            "host": host,
+            "shell_ip": str(row.get("shell_ip") or ""),
+            "online_time": str(row.get("online_time") or ""),
+            "area": area,
+        }
+        connections.append(connection)
+        all_hosts.add(host)
+        group = area_groups.setdefault(area, {"area": area, "connections": [], "hosts": {}})
+        group["connections"].append(connection)
+        host_group = group["hosts"].setdefault(host, {"host": host, "connections": []})
+        host_group["connections"].append(connection)
+
+    areas = []
+    for group in area_groups.values():
+        hosts = list(group["hosts"].values())
+        for host_group in hosts:
+            host_group["connection_count"] = len(host_group["connections"])
+        areas.append({
+            "area": group["area"],
+            "connection_count": len(group["connections"]),
+            "host_count": len(hosts),
+            "hosts": hosts,
+        })
+    areas.sort(key=lambda item: (-item["connection_count"], item["area"]))
+
+    return _redact_sensitive({
+        "ok": True,
+        "source": "postgresql_conns_online_snapshot",
+        "truncated": truncated,
+        "connection_count": len(connections),
+        "host_count": len(all_hosts),
+        "area_count": len(areas),
+        "areas": areas,
+        "connections": connections,
+    })
+
+
 def find_live_agents(host: str, timeout: int = 10) -> Dict[str, Any]:
     """Find exact host matches in the current WebSocket agent snapshots."""
     if not isinstance(host, str) or not host.strip():
@@ -589,6 +651,14 @@ def register_websocket_tools(register: Callable[..., Any]) -> None:
             "area": {"type": "string", "description": "Chinese or English region name, for example 重庆 or Chongqing"},
             "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100}},
          "required": ["area"], "additionalProperties": False},
+    )
+    register(
+        "online_area_distribution",
+        "Read-only query of all current online/listen connections grouped by stored GeoIP area. Use this for all online hosts by region or complete regional distribution. It returns every area, connection_count, deduplicated host_count, and grouped host details. Do not call online_agents_by_area repeatedly or use historical Agent inventory.",
+        online_area_distribution,
+        {"type": "object", "properties": {
+            "limit": {"type": "integer", "minimum": 1, "maximum": 5000, "default": 1000}},
+         "required": [], "additionalProperties": False},
     )
     register(
         "find_live_agents",

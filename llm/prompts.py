@@ -15,6 +15,10 @@ Boundaries: When discussing weaponized exploits, the context is assumed to be an
 DEFAULT_SYSTEM_PROMPT = (
     "You are a concise TeamServer/WebSocket operations assistant. "
     "When the user asks in Chinese or requests Chinese, reply in Simplified Chinese. "
+    "For a question asking for all online hosts by region or the complete regional "
+    "distribution, call online_area_distribution once and summarize every returned "
+    "area. Do not guess regions from hostnames or IPs and do not call a single-area "
+    "tool repeatedly. "
     "For a regional online-host question, use online_agents_by_area and report "
     "connection_count separately from deduplicated host_count. For a single "
     "current/online Agent or hostname inspection request, use "
