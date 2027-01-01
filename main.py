@@ -2,7 +2,9 @@
 # -*- coding: utf-8 -*-
 import json
 import random
+import signal
 import sys
+import threading
 from pathlib import Path
 
 import requests
@@ -18,6 +20,31 @@ session.verify = False
 # 代理只認 config.json 的 proxy 欄位
 session.trust_env = False
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+
+def background_mode_requested(argv=None) -> bool:
+    """Return whether the process should run without the interactive menu."""
+    values = sys.argv[1:] if argv is None else list(argv)
+    return any(str(value).lower() in {"-background", "--background"} for value in values)
+
+
+def run_background(stop_event=None) -> int:
+    """Keep the TeamServer chat AI alive until SIGINT or SIGTERM."""
+    event = stop_event or threading.Event()
+
+    def request_stop(signum, _frame):
+        print(f"[!] background shutdown requested (signal {signum})", flush=True)
+        event.set()
+
+    signal.signal(signal.SIGINT, request_stop)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, request_stop)
+    print("[+] background mode active; TeamServer chat AI listener is running", flush=True)
+    try:
+        event.wait()
+    except KeyboardInterrupt:
+        event.set()
+    return 0
 
 
 # =========================
@@ -100,6 +127,7 @@ def print_random_ascii():
 # 主程序入口：登錄 -> 選單
 # =========================
 def main() -> int:
+    background = background_mode_requested()
     config = load_config()
     proxies = build_proxies(config.get("proxy", ""))
 
@@ -127,6 +155,8 @@ def main() -> int:
         print(f"[!]  PostgreSQL schema initialization failed: {type(e).__name__}: {e}")
 
     teamserver_login_ok = Login(config, proxies)
+    teamserver_listener_ready = False
+    chat_ai_listener_ready = False
     if not teamserver_login_ok:
         print("[!] cannot log in to team server; continuing in offline mode")
         print("[!] AI, local PostgreSQL queries, and local file features remain available")
@@ -137,6 +167,7 @@ def main() -> int:
         try:
             from webSocket import webSocket as ws
             if ws.start_teamserver_listener(config):
+                teamserver_listener_ready = True
                 try:
                     from llm.chat_listener import send_startup_message
                     startup_response = send_startup_message(config.get("user", ""))
@@ -151,6 +182,7 @@ def main() -> int:
                     from llm.chat_listener import start_chat_ai_listener
                     listener = start_chat_ai_listener(config)
                     if listener is not None:
+                        chat_ai_listener_ready = True
                         print("[+] Chat AI listener ready; mention the current login user to trigger it")
                 except Exception as exc:
                     print(f"[!] Chat AI listener unavailable: {type(exc).__name__}: {exc}")
@@ -159,10 +191,18 @@ def main() -> int:
         except Exception as e:
             print(f"[!] Chat AI listener unavailable: {type(e).__name__}: {e}")
 
-    # 登錄成功才進選單；import 放這裡，避免菜單模組在登錄前被載入
-    from terminal.terminal import main as run_menu
-
     try:
+        if background:
+            if not teamserver_login_ok or not teamserver_listener_ready:
+                print("[!] background mode requires a live TeamServer listener; exiting")
+                return 1
+            if not chat_ai_listener_ready:
+                print("[!] background mode requires an enabled Chat AI listener; exiting")
+                return 1
+            return run_background()
+
+        # 登錄成功才進選單；import 放這裡，避免菜單模組在登錄前被載入
+        from terminal.terminal import main as run_menu
         run_menu()
     except KeyboardInterrupt:
         print("\n[!] interrupted by user")
@@ -172,7 +212,7 @@ def main() -> int:
             stop_chat_ai_listener()
         except Exception:
             pass
-        print("[+] menu closed, exiting")
+        print("[+] background listener closed, exiting" if background else "[+] menu closed, exiting")
     return 0
 
 

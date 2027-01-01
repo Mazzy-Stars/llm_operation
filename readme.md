@@ -123,6 +123,25 @@ Startup performs these steps:
 
 A failed TeamServer login does not prevent local PostgreSQL, local-file, or LLM features from starting. TeamServer-dependent commands return an offline error when used.
 
+### Background chat-AI mode
+
+Run without the interactive terminal menu:
+
+```bash
+python3 main.py -background
+```
+
+Background mode requires a successful TeamServer login, a live WebSocket
+listener, and an enabled `ai_listener` configuration. It waits for `SIGINT` or
+`SIGTERM` instead of reading from stdin, so it can run with `nohup`:
+
+```bash
+nohup python3 main.py -background > main.log 2>&1 &
+```
+
+Mention the configured TeamServer login username in team chat to assign work
+to the AI. Progress and the final response are sent back to that chat.
+
 ## Terminal menu
 
 The terminal menu includes:
