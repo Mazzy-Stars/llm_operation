@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import threading
 import time
 from typing import Any, Callable, Dict, Optional
 
@@ -465,7 +466,8 @@ def run_agent_command(
     uid: str,
     cmd: str,
     port: str = "",
-    timeout: int = 30,
+    timeout: int = 600,
+    poll_interval: float = 2.0,
 ) -> Dict[str, Any]:
     """Send one command to an agent and wait for its getResults output."""
     if not isinstance(uid, str) or not uid.strip():
@@ -476,8 +478,14 @@ def run_agent_command(
         timeout = int(timeout)
     except (TypeError, ValueError):
         return {"ok": False, "error": "timeout must be an integer"}
-    if timeout <= 0 or timeout > 300:
-        return {"ok": False, "error": "timeout must be between 1 and 300 seconds"}
+    if timeout <= 0 or timeout > 3600:
+        return {"ok": False, "error": "timeout must be between 1 and 3600 seconds"}
+    try:
+        poll_interval = float(poll_interval)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "poll_interval must be a number"}
+    if poll_interval < 0:
+        return {"ok": False, "error": "poll_interval cannot be negative"}
 
     if _ensure_listener() is None:
         return {"ok": False, "error": "teamserver listener is not connected"}
@@ -503,7 +511,7 @@ def run_agent_command(
             cmd=agent_message,
             port=str(port or "").strip(),
             timeout=timeout,
-            poll_interval=1.0,
+            poll_interval=poll_interval,
         )
     except Exception as exc:
         return {
@@ -519,7 +527,8 @@ def run_agent_command_for_host(
     uid: str,
     cmd: str,
     port: str = "",
-    timeout: int = 30,
+    timeout: int = 600,
+    poll_interval: float = 2.0,
 ) -> Dict[str, Any]:
     """Validate an exact live host/UID pair before sending one command."""
     if not isinstance(host, str) or not host.strip():
@@ -544,7 +553,132 @@ def run_agent_command_for_host(
             "matched_agents": found.get("agents", []),
         }
     resolved_port = str(port or "").strip() or _port_from_server(matches[0].get("server"))
-    return run_agent_command(uid=uid.strip(), cmd=cmd, port=resolved_port, timeout=timeout)
+    return run_agent_command(
+        uid=uid.strip(), cmd=cmd, port=resolved_port,
+        timeout=timeout, poll_interval=poll_interval,
+    )
+
+
+_SECURITY_TASK_MANAGER = None
+_SECURITY_TASK_MANAGER_LOCK = threading.RLock()
+
+
+def _security_task_manager():
+    """Return the process-local persistent security-task manager."""
+    global _SECURITY_TASK_MANAGER
+    with _SECURITY_TASK_MANAGER_LOCK:
+        if _SECURITY_TASK_MANAGER is None:
+            from llm.security_task import SecurityTaskManager
+
+            _SECURITY_TASK_MANAGER = SecurityTaskManager()
+        return _SECURITY_TASK_MANAGER
+
+
+def _security_task_failure(exc: Exception) -> Dict[str, Any]:
+    return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def create_security_task(
+    target: str,
+    host: str,
+    uid: str,
+    authorization_scope: str,
+    steps: list[dict],
+    confirm: str = "",
+) -> Dict[str, Any]:
+    """Create a persisted, ordered Agent workflow after exact confirmation."""
+    try:
+        task = _security_task_manager().create_task(
+            target=target,
+            host=host,
+            uid=uid,
+            authorization_scope=authorization_scope,
+            steps=steps,
+            confirm=confirm,
+        )
+        return {"ok": True, **task}
+    except (KeyError, PermissionError, TypeError, ValueError) as exc:
+        return _security_task_failure(exc)
+
+
+def list_security_tasks() -> Dict[str, Any]:
+    """Read-only summaries of persisted security workflows."""
+    try:
+        return {"ok": True, "tasks": _security_task_manager().list_tasks()}
+    except (KeyError, TypeError, ValueError) as exc:
+        return _security_task_failure(exc)
+
+
+def start_security_task(task_id: str, confirm: str = "") -> Dict[str, Any]:
+    """Start a queued/paused workflow; execution remains checkpointed."""
+    try:
+        return {"ok": True, **_security_task_manager().start_task(task_id, confirm=confirm)}
+    except (KeyError, PermissionError, TypeError, ValueError) as exc:
+        return _security_task_failure(exc)
+
+
+def get_security_task_status(task_id: str) -> Dict[str, Any]:
+    """Read one workflow status without executing another Agent command."""
+    try:
+        return {"ok": True, **_security_task_manager().get_status(task_id)}
+    except (KeyError, TypeError, ValueError) as exc:
+        return _security_task_failure(exc)
+
+
+def wait_security_task(
+    task_id: str,
+    timeout: int = 3600,
+    poll_interval: float = 2.0,
+) -> Dict[str, Any]:
+    """Wait for a checkpoint or terminal state without sending another command."""
+    try:
+        status = _security_task_manager().wait_task(
+            task_id, timeout=timeout, poll_interval=poll_interval
+        )
+        return {"ok": status.get("status") == "completed", **status}
+    except (KeyError, TypeError, ValueError) as exc:
+        return _security_task_failure(exc)
+
+
+def pause_security_task(task_id: str) -> Dict[str, Any]:
+    """Pause a workflow at the next step boundary."""
+    try:
+        return {"ok": True, **_security_task_manager().pause_task(task_id)}
+    except (KeyError, TypeError, ValueError) as exc:
+        return _security_task_failure(exc)
+
+
+def resume_security_task(
+    task_id: str,
+    confirm: str = "",
+    retry_interrupted: bool = False,
+) -> Dict[str, Any]:
+    """Resume a paused workflow after exact confirmation."""
+    try:
+        return {
+            "ok": True,
+            **_security_task_manager().resume_task(
+                task_id, confirm=confirm, retry_interrupted=retry_interrupted
+            ),
+        }
+    except (KeyError, PermissionError, TypeError, ValueError) as exc:
+        return _security_task_failure(exc)
+
+
+def cancel_security_task(task_id: str) -> Dict[str, Any]:
+    """Cancel a workflow; an already-running Agent command is not killed."""
+    try:
+        return {"ok": True, **_security_task_manager().cancel_task(task_id)}
+    except (KeyError, TypeError, ValueError) as exc:
+        return _security_task_failure(exc)
+
+
+def get_security_task_report(task_id: str) -> Dict[str, Any]:
+    """Return persisted step results and evidence for a workflow."""
+    try:
+        return _security_task_manager().get_report(task_id)
+    except (KeyError, TypeError, ValueError) as exc:
+        return _security_task_failure(exc)
 
 
 def collect_agent_inventory(
@@ -768,7 +902,7 @@ def register_websocket_tools(register: Callable[..., Any]) -> None:
     )
     register(
         "run_agent_command",
-        "Only when the user explicitly asks: send one command to the specified TeamServer agent, then wait for and return its getResults output. Do not invent uid, cmd, or port.",
+        "Only when the user explicitly asks: send one command to the specified TeamServer agent once, then keep polling getResults for the same UID/taskid until the sleeping Agent returns non-empty output. Never resend msg and never invent uid, cmd, or port.",
         run_agent_command,
         {
             "type": "object",
@@ -776,7 +910,8 @@ def register_websocket_tools(register: Callable[..., Any]) -> None:
                 "uid": {"type": "string", "description": "Exact agent UID"},
                 "cmd": {"type": "string", "description": "Exact agent command requested by the user"},
                 "port": {"type": "string", "description": "Optional TeamServer listener port"},
-                "timeout": {"type": "integer", "minimum": 1, "maximum": 300, "default": 30},
+                "timeout": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 600},
+                "poll_interval": {"type": "number", "minimum": 0, "default": 2},
             },
             "required": ["uid", "cmd"],
             "additionalProperties": False,
@@ -784,7 +919,7 @@ def register_websocket_tools(register: Callable[..., Any]) -> None:
     )
     register(
         "run_agent_command_for_host",
-        "Only when the user explicitly asks: find the exact live hostname and exact UID pair, verify they refer to the same current Agent, then send one requested command and wait for getResults. Never guess or substitute a UID, host, command, or port.",
+        "Only when the user explicitly asks: find the exact live hostname and exact UID pair, verify they refer to the same current Agent, send the requested msg once, then keep polling getResults for the same UID/taskid until non-empty output. Never resend msg, guess, or substitute a UID, host, command, or port.",
         run_agent_command_for_host,
         {
             "type": "object",
@@ -793,7 +928,8 @@ def register_websocket_tools(register: Callable[..., Any]) -> None:
                 "uid": {"type": "string", "description": "Exact Agent UID"},
                 "cmd": {"type": "string", "description": "Exact command requested by the user"},
                 "port": {"type": "string", "description": "Optional listener port"},
-                "timeout": {"type": "integer", "minimum": 1, "maximum": 300, "default": 30},
+                "timeout": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 600},
+                "poll_interval": {"type": "number", "minimum": 0, "default": 2},
             },
             "required": ["host", "uid", "cmd"],
             "additionalProperties": False,
@@ -814,6 +950,103 @@ def register_websocket_tools(register: Callable[..., Any]) -> None:
             "required": ["uid"],
             "additionalProperties": False,
         },
+    )
+    register(
+        "create_security_task",
+        "Create a persisted, ordered Agent workflow for an explicitly authorized target. Every step must be supplied by the user or an approved plan; do not invent targets, hostnames, UIDs, commands, or confirmation. This only queues the task.",
+        create_security_task,
+        {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Exact authorized target or scope"},
+                "host": {"type": "string", "description": "Exact live Agent hostname"},
+                "uid": {"type": "string", "description": "Exact live Agent UID"},
+                "authorization_scope": {"type": "string", "description": "User-provided written authorization scope"},
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "cmd": {"type": "string"},
+                            "port": {"type": "string"},
+                            "timeout": {"type": "integer", "minimum": 1, "maximum": 3600},
+                            "poll_interval": {"type": "number", "minimum": 0, "maximum": 60},
+                            "active": {"type": "boolean"},
+                        },
+                        "required": ["name", "cmd"],
+                        "additionalProperties": False,
+                    },
+                },
+                "confirm": {"type": "string", "description": "Exact user-provided CONFIRM token"},
+            },
+            "required": ["target", "host", "uid", "authorization_scope", "steps", "confirm"],
+            "additionalProperties": False,
+        },
+    )
+    register(
+        "start_security_task",
+        "Start a queued or paused authorized Agent workflow. Requires the exact user-provided confirm=CONFIRM. Returns immediately; poll status instead of resending steps.",
+        start_security_task,
+        {"type": "object", "properties": {
+            "task_id": {"type": "string"}, "confirm": {"type": "string"}},
+         "required": ["task_id", "confirm"], "additionalProperties": False},
+    )
+    register(
+        "list_security_tasks",
+        "Read-only summaries of persisted security workflows. It never sends an Agent command and does not expose step results.",
+        list_security_tasks,
+        {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+    )
+    register(
+        "get_security_task_status",
+        "Read-only status for a persisted security workflow, including current step and step states. It never sends an Agent command.",
+        get_security_task_status,
+        {"type": "object", "properties": {"task_id": {"type": "string"}},
+         "required": ["task_id"], "additionalProperties": False},
+    )
+    register(
+        "wait_security_task",
+        "Wait for a queued Agent workflow to reach completed, failed, cancelled, or paused without sending a new command. A timeout returns the current status with wait_timed_out=true.",
+        wait_security_task,
+        {"type": "object", "properties": {
+            "task_id": {"type": "string"},
+            "timeout": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 3600},
+            "poll_interval": {"type": "number", "minimum": 0, "maximum": 60, "default": 2},
+        }, "required": ["task_id"], "additionalProperties": False},
+    )
+    register(
+        "pause_security_task",
+        "Pause a workflow at the next step boundary. The current Agent command may finish; no new step is started after the pause request.",
+        pause_security_task,
+        {"type": "object", "properties": {"task_id": {"type": "string"}},
+         "required": ["task_id"], "additionalProperties": False},
+    )
+    register(
+        "resume_security_task",
+        "Resume a paused workflow from its persisted current step. Requires the exact user-provided confirm=CONFIRM. If a process restart interrupted a command, also require explicit retry_interrupted=true after human review; never assume the command is safe to resend.",
+        resume_security_task,
+        {"type": "object", "properties": {
+            "task_id": {"type": "string"},
+            "confirm": {"type": "string"},
+            "retry_interrupted": {"type": "boolean", "default": False}},
+         "required": ["task_id", "confirm"], "additionalProperties": False},
+    )
+    register(
+        "cancel_security_task",
+        "Cancel a queued, paused, or running workflow. A command already waiting on a sleeping Agent is not forcibly killed; its result is ignored by the task after cancellation.",
+        cancel_security_task,
+        {"type": "object", "properties": {"task_id": {"type": "string"}},
+         "required": ["task_id"], "additionalProperties": False},
+    )
+    register(
+        "get_security_task_report",
+        "Read-only final or partial report for a persisted security workflow, including real step results and incomplete/failed status.",
+        get_security_task_report,
+        {"type": "object", "properties": {"task_id": {"type": "string"}},
+         "required": ["task_id"], "additionalProperties": False},
     )
     register(
         "start_server",

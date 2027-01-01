@@ -137,6 +137,7 @@ The terminal menu includes:
 | `info` | Show full agent information | PostgreSQL |
 | `conns` | List connection records | PostgreSQL |
 | `msg listen` | Send one `msg`, then poll `getResults` | TeamServer |
+| `security` | Create and control persisted, ordered Agent workflows | Local / TeamServer for execution |
 | `generate` | Generate implant source code | TeamServer |
 | `llm` | Start the configured third-party LLM chat | LLM endpoint |
 | `ikey` | Insert an agent key | Not implemented as a safe dedicated wrapper |
@@ -198,6 +199,30 @@ msg listen
 ```
 
 The command asks for a UID, command body, optional port, and timeout. It sends `msg` once, waits for acceptance, then repeatedly calls `getResults` with the same `uid` and `taskid`. An empty result is treated as not ready.
+
+### Run a persisted multi-step Agent task
+
+```text
+security
+```
+
+The `security` submenu keeps the plan and lifecycle outside the model's free-form
+tool loop. `create` records an exact authorized target, live Agent host/UID,
+written authorization scope, and ordered command steps. `start` executes one step
+at a time in a background worker. Each step stores its status and real result;
+the worker stops on failure and never runs a later step after pause or cancel.
+
+Use `status` or `wait` to monitor the task, `pause`/`resume` for a checkpoint, and
+`report` to read completed or partial evidence. The manager persists checkpoints
+to `llm/security_tasks.json` (ignored as runtime data); an in-progress task becomes
+`paused` after process restart instead of being reported as running. If the
+process stopped while a command was marked `running`, the step becomes
+`interrupted` and resume requires an explicit `retry` choice after human review,
+so the manager does not silently resend a possibly duplicated command. A pause or
+cancel requested during a sleeping Agent command is cooperative: the current
+command may finish, but no next step is started. The CLI requires the literal
+`CONFIRM` for create, start, and resume, and requires a separate cancellation
+confirmation.
 
 ### Operate one agent in a shell session
 

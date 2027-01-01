@@ -2,6 +2,7 @@
 config.json
 cookies.txt
 llm/llm_context.json
+llm/security_tasks.json
 server/6643.json
 server/server.log
 server/targer.txt

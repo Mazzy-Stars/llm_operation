@@ -30,11 +30,15 @@ Only the tool name and argument names are printed. Argument values, passwords, A
 | Group all online hosts by GeoIP area | `online_area_distribution(limit=1000)` | Read-only `conns`/listen snapshot query; returns every stored area, connection count, and deduplicated host count |
 | Read local recon files | `read_recon_pipeline_files()` | Reads the local `SKILL.md` and `scripts/recon.ps1` together; no TeamServer file access |
 | Run local recon script | `run_recon_pipeline(domain, wordlist_dir, confirm="CONFIRM")` | Runs the fixed local PowerShell script after exact confirmation |
-| Run one command on a named Agent | `run_agent_command_for_host(host, uid, cmd, port="", timeout=30)` | Validates the exact live host/UID pair before sending and polling `getResults` |
+| Run one command on a named Agent | `run_agent_command_for_host(host, uid, cmd, port="", timeout=600, poll_interval=2)` | Validates the exact live host/UID pair, sends `msg` once, then polls only `getResults` for sleeping Agents |
 | Find agents by stored GeoIP area | `local_agents_by_area(area, limit=100)` | Read-only historical PostgreSQL query across regular and Windows agents; not an online-status query |
 | Find current online agents | `find_live_agents(host, timeout=10)` | Exact hostname match against WebSocket `agentList`/`winAgentList`; no PostgreSQL |
 | Inspect one current online agent | `inspect_live_agent_by_host(host, timeout=30)` | One bounded read-only inventory after exact live-host lookup |
 | List/read local files | `list_local_directory()`, `read_local_text_file()`, `local_file_info()` | Implemented |
+| List persisted Agent tasks | `list_security_tasks()` | Read-only task summaries; no Agent command is sent |
+| Create a persisted multi-step Agent task | `create_security_task(...)` | Requires exact user-provided `confirm=CONFIRM`; queues only the supplied ordered steps |
+| Start/resume a persisted task | `start_security_task(task_id, confirm="CONFIRM")`, `resume_security_task(...)` | Runs steps in a background worker from the checkpoint; does not resend completed steps; restart-interrupted steps require explicit review/retry |
+| Inspect/control a task | `get_security_task_status`, `pause_security_task`, `cancel_security_task`, `get_security_task_report` | Status/report are read-only; pause is cooperative and cancel does not kill a command already waiting on an Agent |
 
 ## Implemented TeamServer wrappers
 
@@ -48,7 +52,7 @@ Only the tool name and argument names are printed. Argument values, passwords, A
 | `getWhitelist` | `get_whitelist(timeout=10)` | Read-only live TeamServer query |
 | `saveWhitelist` | `save_whitelist(text, timeout=10)` | Explicit replacement only; sends exact supplied text |
 | Generic route | `websocket_send(path, body)` | Escape hatch only; do not guess path/body |
-| `msg` + `getResults` | `run_agent_command(uid, cmd, port="", timeout=30)` | Implemented LLM tool; sends once, polls the same `uid` + generated `taskid`, and returns the agent result. User must explicitly request the command. |
+| `msg` + `getResults` | `run_agent_command(uid, cmd, port="", timeout=600, poll_interval=2)` | Implemented LLM tool; sends `msg` once, then polls only `getResults` with the same `uid` + generated `taskid` so sleeping Agents are not given duplicate commands. User must explicitly request the command. |
 | Read-only Agent inventory | `collect_agent_inventory(uid, os_hint="", port="", timeout=30)` | Use when the user asks to inspect an Agent or says to send commands and check the output. Runs bounded OS, hardware, network, GPU, and runtime checks. |
 | `agentcode` | `webSocket.index.generate_agent_code(system, server_port)` | Terminal command: `generate -system <os> -server <port>`; requires a valid listener/keyPart |
 
@@ -70,6 +74,38 @@ host/UID pair against the live Agent snapshot, resolves the listener port when
 needed, sends one bounded command, and waits for non-empty `getResults`. If the
 pair is not found, stop and report that result.
 
+For a multi-step authorized workflow, use the persisted security-task tools rather
+than making the model manually repeat a chain of low-level commands:
+
+1. Call `create_security_task` once with the exact target, host, UID,
+   `authorization_scope`, and ordered user-approved `steps`.
+2. Call `start_security_task` once. It returns immediately while a background
+   worker executes one step at a time.
+3. Call `wait_security_task` when the AI should wait for a terminal state, or use
+   `get_security_task_status` to monitor progress. Use `pause_security_task`
+   before a step boundary, and `resume_security_task` with the exact user-provided
+   confirmation to continue from the persisted checkpoint. If a process restart
+   interrupted a command, add `retry_interrupted=true` only after reviewing the
+   possible duplicate-command risk.
+4. Use `get_security_task_report` for completed or partial evidence. A failed,
+   cancelled, or paused task is incomplete; do not describe it as a completed
+   vulnerability finding.
+
+The orchestrator validates exact host/UID values by delegating each step to
+`run_agent_command_for_host`, preserves the Agent sleep-aware `msg` + `getResults`
+polling behavior, persists every real result, stops on the first failed step, and
+turns an in-progress task into `paused` after process restart. It does not invent
+commands, expand target scope, force-stop a remote command, or perform exploitation
+unless the user explicitly supplied that step and confirmation.
+
+The interactive terminal exposes the same lifecycle under `security`:
+`list`, `create`, `start <task_id>`, `status <task_id>`, `wait <task_id>`,
+`pause <task_id>`, `resume <task_id> [retry]`, `cancel <task_id>`, and
+`report <task_id>`. The CLI asks for the literal `CONFIRM` before creating,
+starting, or resuming a workflow; it asks separately before cancellation. Use
+`retry` only when status reports an `interrupted` step after process restart and
+the operator has reviewed duplicate-command risk.
+
 When the user explicitly asks to run a command on a known Agent, call:
 
 ```json
@@ -77,7 +113,8 @@ When the user explicitly asks to run a command on a known Agent, call:
   "uid": "exact Agent UID",
   "cmd": "exact command requested by the user",
   "port": "optional listener port",
-  "timeout": 30
+  "timeout": 600,
+  "poll_interval": 2
 }
 ```
 
@@ -86,7 +123,7 @@ Execution flow:
 1. Confirm that the user provided or the current TeamServer data contains the exact `uid`.
 2. Preserve a user supplied command exactly. If the user explicitly asks to "send some commands", "check the output", or inspect the Agent environment without naming individual commands, call `collect_agent_inventory` instead of asking the user to write the inventory commands.
 3. Call `run_agent_command` with the exact `uid` and `cmd` when a specific command is supplied. Supply `port` only when known; the wrapper resolves it from PostgreSQL otherwise. Plain shell text is automatically wrapped as `{"command":"shell","args":["..."]}` before it is sent to the Agent.
-4. The wrapper sends one `msg`, waits for the TeamServer acceptance response, then polls `getResults` with the same `uid` and generated `taskid` until non-empty output or timeout.
+4. The wrapper sends one `msg`, waits for the TeamServer acceptance response, then polls only `getResults` with the same `uid` and generated `taskid` until non-empty output or timeout. An empty result means "not ready"; it must not trigger a second `msg`.
 5. Report the returned `result` as the Agent output. Report `ok=false`, connection errors, Agent errors, and timeouts as failures.
 
 A heartbeat or an online status proves only that the Agent is connected. It is not command output. Do not claim that a command was sent or completed unless the relevant tool was called and returned its result. If the user asks for a general environment assessment, use `collect_agent_inventory` with the exact UID already present in the conversation or current TeamServer data; do not wait for the user to repeat standard read-only commands. If the tool is missing from the provider's live tool list, report a tool registration/version problem instead of claiming that the Python wrapper does not exist.

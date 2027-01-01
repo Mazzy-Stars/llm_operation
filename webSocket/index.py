@@ -107,15 +107,31 @@ def generate_agent_code(system, server_port, timeout=30):
     return {"taskid": taskid, "source": source, "response": response, "request": body}
 
 
-def send_task_and_get_result(uid, cmd, taskid="", port="", timeout=30, poll_interval=1.0):
-    """Send msg, then poll getResults with the same uid/taskid."""
+DEFAULT_AGENT_RESULT_TIMEOUT = 600
+MAX_AGENT_RESULT_TIMEOUT = 3600
+DEFAULT_AGENT_POLL_INTERVAL = 2.0
+
+
+def send_task_and_get_result(
+    uid,
+    cmd,
+    taskid="",
+    port="",
+    timeout=DEFAULT_AGENT_RESULT_TIMEOUT,
+    poll_interval=DEFAULT_AGENT_POLL_INTERVAL,
+):
+    """Send one msg, then poll getResults until a sleeping Agent replies."""
     uid = str(uid or "").strip()
     if not uid:
         raise ValueError("uid is required")
     if not isinstance(cmd, str) or not cmd.strip():
         raise ValueError("cmd must be a non-empty string")
-    if timeout <= 0 or poll_interval < 0:
-        raise ValueError("timeout must be positive and poll_interval cannot be negative")
+    if timeout <= 0 or timeout > MAX_AGENT_RESULT_TIMEOUT:
+        raise ValueError(
+            f"timeout must be between 1 and {MAX_AGENT_RESULT_TIMEOUT} seconds"
+        )
+    if poll_interval < 0:
+        raise ValueError("poll_interval cannot be negative")
     port = str(port or get_port_by_uid(uid)).strip()
     if not port:
         raise ValueError(f"cannot find listening port for uid: {uid}")
@@ -125,18 +141,41 @@ def send_task_and_get_result(uid, cmd, taskid="", port="", timeout=30, poll_inte
 
     send_since = message_count()
     send("msg", {"uid": uid, "msg": cmd, "taskid": taskid, "port": port})
+
+    def matches_task(message, path):
+        if not isinstance(message, dict) or message.get("path") != path:
+            return False
+        # Some TeamServer versions omit identity fields from the acceptance
+        # response, but never accept a response that contains a different ID.
+        for field, expected in (("uid", uid), ("taskid", taskid)):
+            value = message.get(field)
+            if value not in (None, "") and str(value) != expected:
+                return False
+        return True
+
+    def matches_result(message):
+        if not isinstance(message, dict) or message.get("path") != "getResults":
+            return False
+        return (
+            str(message.get("uid", "")) == uid
+            and str(message.get("taskid", "")) == taskid
+        )
+
     accepted = wait_for(
         "msg", timeout=timeout, since=send_since,
         predicate=lambda item: (
-            isinstance(item, dict) and item.get("path") == "msg"
+            matches_task(item, "msg")
+            and isinstance(item, dict)
             and str(item.get("code", "")) == "200"
         ),
     )
-    if accepted is None:
+    if not isinstance(accepted, dict):
         raise TimeoutError(f"timeout waiting for msg response: taskid={taskid}")
     if str(accepted.get("code", "")) != "200":
         raise RuntimeError(f"msg failed: {accepted}")
 
+    # Never resend msg: a sleeping Agent may execute every duplicate later.
+    # Only getResults is repeated while waiting for the queued result.
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         result_since = message_count()
@@ -145,18 +184,15 @@ def send_task_and_get_result(uid, cmd, taskid="", port="", timeout=30, poll_inte
             "getResults",
             timeout=min(2, max(0.1, deadline - time.monotonic())),
             since=result_since,
-            predicate=lambda item: (
-                isinstance(item, dict) and item.get("path") == "getResults"
-                and str(item.get("uid", uid)) == uid
-                and str(item.get("taskid", taskid)) == taskid
-            ),
+            predicate=matches_result,
         )
-        if response is None:
+        if not isinstance(response, dict):
             continue
-        if str(response.get("code", "")) not in ("", "200"):
+        code = str(response.get("code", ""))
+        if code not in ("", "200", "404"):
             raise RuntimeError(f"getResults failed: {response}")
         result = response.get("data", "")
-        if result not in (None, ""):
+        if result is not None and str(result).strip():
             return {
                 "uid": uid, "taskid": taskid, "port": port,
                 "msg_response": accepted, "result_response": response,

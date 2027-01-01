@@ -233,9 +233,9 @@ def msg_and_listen(uid: str = "") -> bool:
         print("[!] message is required")
         return False
     port = input("port (optional, Enter to read PostgreSQL): ").strip()
-    timeout_text = input("timeout seconds [30]: ").strip()
+    timeout_text = input("timeout seconds [600]: ").strip()
     try:
-        timeout = int(float(timeout_text or "30"))
+        timeout = int(float(timeout_text or "600"))
         if timeout <= 0:
             raise ValueError
     except ValueError:
@@ -368,7 +368,7 @@ def _print_session_result(result) -> None:
         print(result)
 
 
-def _send_session_message(uid: str, command: str, *, timeout: int = 30) -> bool:
+def _send_session_message(uid: str, command: str, *, timeout: int = 600) -> bool:
     from webSocket.index import send_task_and_get_result
 
     try:

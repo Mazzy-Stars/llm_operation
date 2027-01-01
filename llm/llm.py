@@ -31,7 +31,11 @@ from llm.llm_task import (
 )
 from llm.reasoning import normalize_reasoning_level, reasoning_settings
 from llm.translation import needs_translation, translation_messages
-from llm.prompts import AUTHORIZED_RED_TEAM_PERSONA, DEFAULT_SYSTEM_PROMPT
+from llm.prompts import (
+    AUTHORIZED_RED_TEAM_PERSONA,
+    DEFAULT_SYSTEM_PROMPT,
+    reply_language_instruction,
+)
 
 
 class LLMError(RuntimeError):
@@ -103,6 +107,7 @@ class Chat:
         self._translation_cache: Dict[str, str] = {}
         self.last_reasoning = ""
         self.last_task_id = ""
+        self._reply_language_instruction = ""
         self._progress_callback = progress_callback
         self._chat_lock = threading.RLock()
         # 同一個 Chat 的歷史必須按提交順序處理，避免多個輸入互相串歷史。
@@ -426,9 +431,11 @@ class Chat:
         self.last_reasoning = self._extract_reasoning(data)
         return self._extract_text(data)
 
-    def _translate_input(self, text: str) -> str:
+    def _translate_input(self, text: str, *, update_language: bool = False) -> str:
         """Translate non-English user input before it enters chat context."""
         text = str(text)
+        if update_language:
+            self._reply_language_instruction = reply_language_instruction(text)
         if not self.translate_input or not needs_translation(text):
             return text
         if text in self._translation_cache:
@@ -442,17 +449,24 @@ class Chat:
         return translated
 
     def _prepare_messages(self, messages: List[dict]) -> List[dict]:
-        """Translate older non-English user turns before sending context."""
-        if not self.translate_input:
-            return messages
-        prepared = []
-        for message in messages:
-            if message.get("role") == "user" and isinstance(message.get("content"), str):
-                item = dict(message)
-                item["content"] = self._translate_input(item["content"])
-                prepared.append(item)
-            else:
-                prepared.append(message)
+        """Prepare the request without retranslating conversation history.
+
+        The current user turn is translated once before it is appended to
+        ``self.messages``. Translating every historical turn on every tool
+        loop creates nested model requests and makes a short question appear
+        to hang.
+        """
+        prepared = list(messages)
+        if self._reply_language_instruction:
+            insert_at = next(
+                (index + 1 for index, item in enumerate(prepared)
+                 if item.get("role") == "system"),
+                0,
+            )
+            prepared.insert(insert_at, {
+                "role": "system",
+                "content": self._reply_language_instruction,
+            })
         return prepared
 
     @staticmethod
@@ -587,7 +601,7 @@ class Chat:
         """多輪對話：自動帶上之前的歷史。"""
         with self._chat_lock, context_lock():
             self._refresh_context()
-            text = self._translate_input(text)
+            text = self._translate_input(text, update_language=True)
             self.last_task_id = new_task_id()
             self.messages.append({"role": "user", "content": text})
             self._save_context()
@@ -604,7 +618,7 @@ class Chat:
         """在背景任務中執行一輪多輪對話。"""
         with self._chat_lock, context_lock():
             self._refresh_context()
-            text = self._translate_input(text)
+            text = self._translate_input(text, update_language=True)
             self.messages.append({"role": "user", "content": text})
             self._save_context()
             if self._tools:
@@ -642,7 +656,7 @@ class Chat:
         """Team chat turn that also sends the shared conversation history."""
         with self._chat_lock, context_lock():
             self._refresh_context()
-            text = self._translate_input(text)
+            text = self._translate_input(text, update_language=True)
             self.last_task_id = new_task_id()
             self.messages.append({"role": "user", "content": text})
             self._save_context()

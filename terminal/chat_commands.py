@@ -7,12 +7,37 @@ from pathlib import Path
 
 from llm.llm_task import TASK_BORDER, safe_progress_question
 
-from .common import _ensure_listener, active_prompt, read_prompt
+from .common import _ensure_listener, activate_prompt, read_prompt, write_async_output
 
 _LLM_OUTPUT_LOCK = threading.RLock()
 _TASK_BORDER = TASK_BORDER
 _ACTIVE_TASK_ID = ""
 _TASK_BOX_OPEN = False
+_PENDING_TASKS = []
+
+
+def _task_id_from_output(output: str) -> str:
+    """Extract the task ID from the runner's fixed completion envelope."""
+    for line in str(output).splitlines():
+        if line.startswith("TASK:"):
+            return line[5:].strip()
+    return ""
+
+
+def _open_task_box(task_id: str, question: str) -> None:
+    """Render one task header; callers hold the output lock."""
+    global _ACTIVE_TASK_ID, _TASK_BOX_OPEN
+    _ACTIVE_TASK_ID = str(task_id)
+    _TASK_BOX_OPEN = True
+    write_async_output(
+        "\n".join(
+            [
+                _TASK_BORDER,
+                f"submitted TASK:{task_id} | question: {safe_progress_question(question)}",
+                "[LLM] background task is running; model and Python-tool progress will appear here",
+            ]
+        )
+    )
 
 
 def _read_llm_input(prompt: str) -> str:
@@ -23,12 +48,13 @@ def _read_llm_input(prompt: str) -> str:
 def _print_llm_progress(message: str) -> None:
     """Print progress inside the currently open task box."""
     with _LLM_OUTPUT_LOCK:
-        print(str(message).strip())
+        write_async_output(str(message).strip())
 
 
 def _print_llm_task_output(output: str) -> None:
     """Complete the open task box with the model result."""
     global _ACTIVE_TASK_ID, _TASK_BOX_OPEN
+    completed_task_id = _task_id_from_output(output)
     visible_lines = [
         line for line in str(output).splitlines()
         if not line.startswith(("question > ", "TASK:"))
@@ -38,23 +64,34 @@ def _print_llm_task_output(output: str) -> None:
     if visible_lines and visible_lines[-1] == _TASK_BORDER:
         visible_lines.pop()
     with _LLM_OUTPUT_LOCK:
-        for line in visible_lines:
-            print(line)
-        print(_TASK_BORDER)
+        # Chat's runner is single-worker, so completion order matches the
+        # submission queue. Keep this guard for callbacks arriving late.
+        if completed_task_id and completed_task_id != _ACTIVE_TASK_ID:
+            return
+        write_async_output("\n".join([*visible_lines, _TASK_BORDER]))
         _ACTIVE_TASK_ID = ""
         _TASK_BOX_OPEN = False
+        if _PENDING_TASKS:
+            next_task = _PENDING_TASKS.pop(0)
+            _open_task_box(next_task["task_id"], next_task["question"])
 
 
 def _print_llm_task_submitted(task_id: str, question: str) -> None:
     """Open one box before the worker can emit any progress."""
-    global _ACTIVE_TASK_ID, _TASK_BOX_OPEN
-    question = safe_progress_question(question)
     with _LLM_OUTPUT_LOCK:
-        _ACTIVE_TASK_ID = str(task_id)
-        _TASK_BOX_OPEN = True
-        print(_TASK_BORDER)
-        print(f"submitted TASK:{task_id} | question: {question}")
-        print("[LLM] background task is running; model and Python-tool progress will appear here")
+        if _TASK_BOX_OPEN:
+            _PENDING_TASKS.append({"task_id": str(task_id), "question": str(question)})
+            return
+        _open_task_box(task_id, question)
+
+
+def _submit_llm_task(llm, text: str) -> str:
+    """Submit one task without blocking the interactive input loop."""
+    return llm.chat_async(
+        text,
+        callback=_print_llm_task_output,
+        on_submit=_print_llm_task_submitted,
+    )
 
 
 def _show_llm_models(llm) -> None:
@@ -148,17 +185,14 @@ def llm_handler_server():
             continue
 
         try:
-            task_id = llm.chat_async(
-                text,
-                callback=_print_llm_task_output,
-                on_submit=_print_llm_task_submitted,
-            )
-            # Keep the next prompt below the completed task box.
-            llm.wait_task(task_id)
+            # Do not wait here. The worker owns progress/final output while
+            # the main thread immediately returns to read_prompt().
+            activate_prompt(prompt)
+            _submit_llm_task(llm, text)
         except LLMError as e:
-            print(f"  LLM error: {e}")
+            write_async_output(f"  LLM error: {e}")
         except Exception as e:
-            print(f"  chat error: {type(e).__name__}: {e}")
+            write_async_output(f"  chat error: {type(e).__name__}: {e}")
 
 
 def show_logs(limit: int = 100):

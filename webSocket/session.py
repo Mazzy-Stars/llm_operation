@@ -254,7 +254,7 @@ def run_agent_feature(
     command: str,
     args: list[Any],
     *,
-    timeout: int = 30,
+    timeout: int = 600,
     transport: Optional[Any] = None,
 ) -> dict:
     """Run a documented nested Agent command through the normal msg flow."""

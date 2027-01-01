@@ -21,6 +21,7 @@ if __package__ in (None, ""):
 from .common import QUIT_WORDS, clear_screen, read_prompt, ws
 from .server_commands import generate_agent_code_menu, manager_server
 from .chat_commands import chat_file, delete_chat_record, llm_handler_server, pgsql_status
+from .security_commands import security_tasks
 from .agent_commands import (
     agent_info, agents, conns, delete_agents, delete_conns, delete_loots,
     insertKey, msg, sessions, windows_agents,
@@ -51,6 +52,7 @@ MENU: List[Tuple[str, str, Callable[..., object]]] = [
     ("del loots", "delete loots", delete_loots),
     ("del chat", "delete chat records", delete_chat_record),
     ("cfile", "chat file upload", chat_file),
+    ("security", "create and control persisted Agent tasks", security_tasks),
     ("help", "show this menu", show_help),
 ]
 
