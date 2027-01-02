@@ -52,6 +52,7 @@ from llm.llm_websocket import register_websocket_tools
 from llm.local_files import register_local_file_tools
 from llm.llm_task import (
     AsyncTaskRunner,
+    compact_messages,
     context_lock,
     load_context,
     new_task_id,
@@ -225,6 +226,7 @@ class LocalChat:
         return headers
 
     def _payload(self, messages: List[dict], tools: Optional[list[dict]] = None) -> dict:
+        messages = compact_messages(messages)
         payload = {
             "model": self.model,
             "messages": messages,
@@ -447,7 +449,7 @@ class LocalChat:
         if answer:
             messages.append({"role": "assistant", "content": answer})
             return answer
-        return "工具调用已达到上限，未能生成最终答复。"
+        raise LocalLLMError("tool loop exhausted before a final answer")
 
     def _save_context(self) -> None:
         save_context(self.context_file, self.messages)

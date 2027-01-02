@@ -156,43 +156,47 @@ def llm_handler_server():
         print(f"  LLM init error: {type(e).__name__}: {e}")
         return
 
-    prompt = f"[{llm.model}] >>> "
-    print(f"chatting with model: {llm.model}")
-    print("type 'show llm' to list models; type 'switch llm <model-id>' to switch; type 'quit' to return")
-    print()
-    while True:
-        try:
-            text = _read_llm_input(prompt).strip()
-        except (EOFError, KeyboardInterrupt):
-            print("\nreturn to main menu")
-            return
+    try:
+        prompt = f"[{llm.model}] >>> "
+        print(f"chatting with model: {llm.model}")
+        print("type 'show llm' to list models; type 'switch llm <model-id>' to switch; type 'quit' to return")
+        print()
+        while True:
+            try:
+                text = _read_llm_input(prompt).strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\nreturn to main menu")
+                return
 
-        if text.lower() == "quit":
-            print("return to main menu")
-            return
-        if text.lower() in {"show llm", "show lmm"}:
-            _show_llm_models(llm)
-            continue
-        if text.lower().startswith("switch llm"):
-            _switch_llm_model(llm, text[len("switch llm"):])
-            prompt = f"[{llm.model}] >>> "
-            continue
-        if text.lower() == "switch" or text.lower().startswith("switch "):
-            _switch_llm_model(llm, text[len("switch"):])
-            prompt = f"[{llm.model}] >>> "
-            continue
-        if not text:
-            continue
+            if text.lower() == "quit":
+                print("return to main menu")
+                return
+            if text.lower() in {"show llm", "show lmm"}:
+                _show_llm_models(llm)
+                continue
+            if text.lower().startswith("switch llm"):
+                _switch_llm_model(llm, text[len("switch llm"):])
+                prompt = f"[{llm.model}] >>> "
+                continue
+            if text.lower() == "switch" or text.lower().startswith("switch "):
+                _switch_llm_model(llm, text[len("switch"):])
+                prompt = f"[{llm.model}] >>> "
+                continue
+            if not text:
+                continue
 
-        try:
-            # Do not wait here. The worker owns progress/final output while
-            # the main thread immediately returns to read_prompt().
-            activate_prompt(prompt)
-            _submit_llm_task(llm, text)
-        except LLMError as e:
-            write_async_output(f"  LLM error: {e}")
-        except Exception as e:
-            write_async_output(f"  chat error: {type(e).__name__}: {e}")
+            try:
+                # Do not wait here. The worker owns progress/final output while
+                # the main thread immediately returns to read_prompt().
+                activate_prompt(prompt)
+                _submit_llm_task(llm, text)
+            except LLMError as e:
+                write_async_output(f"  LLM error: {e}")
+            except Exception as e:
+                write_async_output(f"  chat error: {type(e).__name__}: {e}")
+    finally:
+        # Returning to the main menu must not leave a task executor behind.
+        llm.close()
 
 
 def show_logs(limit: int = 100):

@@ -32,7 +32,6 @@ class ChatAIListener:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._chat: Any = None
-        self._progress_sender = ""
 
     def start(self) -> "ChatAIListener":
         if self._thread and self._thread.is_alive():
@@ -108,25 +107,9 @@ class ChatAIListener:
             return f"@{sender} {answer}"
         return answer
 
-    def _send_chat_line(self, text: str) -> None:
-        """Send a short status line without allowing it to break the LLM task."""
-        from webSocket.chat import send_chat
-
-        line = str(text or "").strip()
-        if not line:
-            return
-        response = send_chat(self._reply_text(self._progress_sender, line))
-        if not isinstance(response, dict) or response.get("code") not in (200, "200"):
-            print(f"[chat-ai listener] status reply failed: {response!r}")
-
     def _on_llm_progress(self, line: str) -> None:
-        """Mirror safe LLM progress into the current TeamServer chat."""
-        try:
-            self._send_chat_line(line)
-        except Exception as exc:
-            # Progress is best-effort; never turn a status-send failure into an
-            # LLM failure or expose request data in the terminal output.
-            print(f"[chat-ai listener] status reply error: {type(exc).__name__}: {exc}")
+        """Print progress locally; never block the model on chat acknowledgements."""
+        print(str(line).strip(), flush=True)
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -140,22 +123,17 @@ class ChatAIListener:
                 prompt = self._prompt(str(row.get("message") or ""))
                 if not prompt:
                     prompt = "Please acknowledge this mention and ask for a task."
-                self._progress_sender = sender
-                self._send_chat_line(
-                    "[LLM] background task is running; model and Python-tool progress will appear here"
-                )
                 answer = self._chat.ask(prompt)
                 from webSocket.chat import send_chat
-                response = send_chat(self._reply_text(sender, answer))
-                if not isinstance(response, dict) or response.get("code") not in (200, "200"):
+                final_text = f"[AI任务完成] {str(answer).strip() or '任务已完成（成功）'}"
+                try:
+                    response = send_chat(self._reply_text(sender, final_text))
+                    if not isinstance(response, dict) or response.get("code") not in (200, "200"):
+                        print(f"[chat-ai listener] completion notification failed: {response!r}")
+                except Exception as notify_exc:
                     print(
-                        "[chat-ai listener] TeamServer reply failed: "
-                        f"{response!r}; ws={webSocket.state()}"
-                    )
-                elif response.get("data") in (None, ""):
-                    print(
-                        "[chat-ai listener] TeamServer accepted reply "
-                        f"without chat data: {response!r}"
+                        "[chat-ai listener] completion notification error: "
+                        f"{type(notify_exc).__name__}: {notify_exc}"
                     )
             except Exception as exc:
                 print(f"[chat-ai listener error] {type(exc).__name__}: {exc}")
@@ -165,13 +143,12 @@ class ChatAIListener:
                     from webSocket.chat import send_chat
                     detail = str(exc).split("api_key", 1)[0].strip()[:240]
                     failure = detail or "the AI task failed before producing a response"
-                    response = send_chat(self._reply_text(sender, f"AI任务失败：{failure}"))
+                    response = send_chat(self._reply_text(sender, f"[AI任务失败] {failure}"))
                     if not isinstance(response, dict) or response.get("code") not in (200, "200"):
                         print(f"[chat-ai listener] failure reply failed: {response!r}")
                 except Exception as reply_exc:
                     print(f"[chat-ai listener] failure reply error: {type(reply_exc).__name__}: {reply_exc}")
             finally:
-                self._progress_sender = ""
                 self._queue.task_done()
 
 

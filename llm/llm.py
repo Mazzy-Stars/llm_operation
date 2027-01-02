@@ -24,6 +24,7 @@ from llm.llm_websocket import register_websocket_tools
 from llm.local_files import register_local_file_tools
 from llm.llm_task import (
     AsyncTaskRunner,
+    compact_messages,
     context_lock,
     load_context,
     new_task_id,
@@ -55,7 +56,7 @@ class Chat:
                  system: Optional[str] = None,
                  temperature: float = 0.7,
                  max_tokens: int = 1024,
-                 timeout: int = 60,
+                 timeout: int = 300,
                  retries: int = 2,
                  verify: bool = True,
                  websocket_tools: bool = False,
@@ -100,8 +101,10 @@ class Chat:
         self._session.verify = verify
 
         self.temperature = temperature
-        self.timeout = timeout
-        self.retries = retries
+        configured_timeout = cfg_ai.get("timeout", timeout)
+        configured_retries = cfg_ai.get("retries", retries)
+        self.timeout = max(1, int(configured_timeout))
+        self.retries = max(0, min(5, int(configured_retries)))
         self.max_tool_steps = max(1, min(12, int(cfg_ai.get("max_tool_steps") or max_tool_steps)))
         self.translate_input = bool(cfg_ai.get("translate_input", translate_input))
         self._translation_cache: Dict[str, str] = {}
@@ -293,6 +296,7 @@ class Chat:
         ]
 
     def _payload(self, messages: List[dict], tools: Optional[list[dict]] = None) -> dict:
+        messages = compact_messages(messages)
         if self.provider == "anthropic":
             # Anthropic：system 放頂層，messages 只能是 user / assistant
             system_parts = [m["content"] for m in messages if m.get("role") == "system"]
@@ -410,8 +414,16 @@ class Chat:
                 resp = self._session.post(self.endpoint, headers=headers, json=payload,
                                           proxies=self.proxies, timeout=self.timeout)
                 if resp.status_code == 200:
+                    try:
+                        data = resp.json()
+                    except ValueError as exc:
+                        last_err = f"invalid JSON response: {exc}"
+                        if attempt < self.retries:
+                            time.sleep(1.5 * (attempt + 1))
+                            continue
+                        raise LLMError(last_err) from exc
                     self._emit_progress("model response received")
-                    return resp.json()
+                    return data
 
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.retries:
                     last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
@@ -577,7 +589,7 @@ class Chat:
         if text:
             messages.append({"role": "assistant", "content": text})
             return text
-        return "工具调用已达到上限，未能生成最终答复。"
+        raise LLMError("tool loop exhausted before a final answer")
 
     # ---------------- 對話 ----------------
     def _save_context(self) -> None:

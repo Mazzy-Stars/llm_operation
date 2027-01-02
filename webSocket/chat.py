@@ -7,6 +7,7 @@ from __future__ import annotations
 import sys
 import uuid
 import json
+import time
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -22,6 +23,7 @@ from webSocket.webSocket import message_count, send, send_binary, wait_for
 # Match the frontend's one task ID reused for message deletion requests.
 _TASK_ID = uuid.uuid4().hex
 CHAT_RESPONSE_TIMEOUT = 10
+CHAT_SEND_RETRIES = 1
 
 
 def _message_count() -> int:
@@ -134,15 +136,27 @@ def delete_msg(uid, index, taskid=None):
     send("delMsgGet", {"uid": uid, "index": str(index), "taskid": taskid})
 
 
-def send_chat(message, timeout: int = CHAT_RESPONSE_TIMEOUT):
-    """發送聊天，收到服務端成功響應後同步 chats 表。"""
+def send_chat(message, timeout: int = CHAT_RESPONSE_TIMEOUT,
+              retries: int = CHAT_SEND_RETRIES):
+    """Send one chat message and wait for its acknowledgement.
+
+    The route is not idempotent.  Never resend after an acknowledgement
+    timeout: the server may have accepted the message while the response was
+    lost, and an automatic retry would duplicate it.
+    """
+    from webSocket import webSocket
+
+    if not webSocket.is_connected():
+        if not webSocket.wait_until_connected(timeout=min(timeout, 10)):
+            raise RuntimeError("TeamServer WebSocket unavailable")
+
     since = _message_count()
     send("sendChat", {"message": message})
     response = _wait_response("sendChat", since=since, timeout=timeout)
-
-    if isinstance(response, dict) and response.get("code") == 200:
+    if isinstance(response, dict) and str(response.get("code")) == "200":
         _sync_chat_row(response.get("data"))
-    return response
+        return response
+    raise RuntimeError("TeamServer did not confirm sendChat")
 
 
 def send_chat_file(file_path, chunk_size: int = 1024 * 1024, timeout: int = 65):

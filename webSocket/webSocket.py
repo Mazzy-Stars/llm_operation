@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
@@ -29,6 +30,10 @@ _geo_reader = None
 _geo_reader_lock = threading.Lock()
 _message_listeners = []
 _message_listeners_lock = threading.RLock()
+_persistence_executor = ThreadPoolExecutor(
+    max_workers=1,
+    thread_name_prefix="ws-persist",
+)
 _live_agents: Dict[str, dict] = {}
 _live_agents_lock = threading.RLock()
 _live_agent_snapshot_paths = set()
@@ -268,8 +273,12 @@ def _chat_delete_payload(message: dict) -> dict:
 
 def _persist_chat_message(message) -> None:
     """轉交給 chat.py，集中處理聊天協議和 PostgreSQL 同步。"""
-    from webSocket.chat import persist_server_message
-    persist_server_message(message)
+    try:
+        from webSocket.chat import persist_server_message
+        persist_server_message(message)
+    except Exception as e:
+        # Database outages must not terminate the WebSocket receive loop.
+        print(f"[database sync error] {type(e).__name__}: {e}")
 
 
 def _persist_agent_message(message) -> None:
@@ -343,6 +352,23 @@ def _persist_plugin_message(message) -> None:
         persist_server_message(message)
     except Exception as e:
         print(f"[database sync error] {type(e).__name__}: {e}")
+
+
+def _persist_received_message(message) -> None:
+    """Persist one frame off the receive thread and isolate every sink."""
+    for handler in (
+        _persist_agent_message,
+        _persist_listen_message,
+        _persist_chat_message,
+        _persist_log_message,
+        _persist_server_message,
+        _persist_loot_message,
+        _persist_plugin_message,
+    ):
+        try:
+            handler(message)
+        except Exception as e:
+            print(f"[database sync error] {type(e).__name__}: {e}")
 
 
 def _connection_fields(item: dict, *, partial: bool) -> dict:
@@ -431,8 +457,10 @@ class TerminalClient:
 
         self._thread: Optional[threading.Thread] = None
         self._closed = threading.Event()
+        self._shutdown = threading.Event()
         self._cond = threading.Condition()
         self._lock = threading.Lock()
+        self._connect_lock = threading.RLock()
 
         self.connected_at = ""
         self.last_error = ""
@@ -443,7 +471,8 @@ class TerminalClient:
     @property
     def connected(self) -> bool:
         return bool(self.ws is not None and getattr(self.ws, "connected", False)
-                    and not self._closed.is_set())
+                    and not self._closed.is_set()
+                    and not self._shutdown.is_set())
 
     # ---------- 連接 ----------
     def _connect_kwargs(self) -> dict:
@@ -466,21 +495,39 @@ class TerminalClient:
         if not self.url:
             raise RuntimeError("WebSocket url is empty")
 
-        self._closed.clear()
-        self.ws = websocket.create_connection(
-            self.url, timeout=timeout, **self._connect_kwargs())
+        with self._connect_lock:
+            self._shutdown.clear()
+            old_ws = self.ws
+            old_thread = self._thread
+            self._closed.set()
+            if old_ws is not None:
+                try:
+                    old_ws.close()
+                except Exception:
+                    pass
+            if old_thread is not None and old_thread.is_alive() and old_thread is not threading.current_thread():
+                old_thread.join(timeout=min(5, max(1, timeout)))
 
-        self.connected_at = datetime.now().isoformat(timespec="seconds")
-        self.last_error = ""
-        self._thread = threading.Thread(target=self._listen, name="ws-listen", daemon=True)
-        self._thread.start()
+            self._closed.clear()
+            ws = websocket.create_connection(
+                self.url, timeout=timeout, **self._connect_kwargs())
+            self.ws = ws
+            self.connected_at = datetime.now().isoformat(timespec="seconds")
+            self.last_error = ""
+            self._thread = threading.Thread(
+                target=self._listen, args=(ws,), name="ws-listen", daemon=True
+            )
+            self._thread.start()
         return self
 
     # ---------- 收 ----------
-    def _listen(self) -> None:
-        while not self._closed.is_set():
+    def _listen(self, ws=None) -> None:
+        ws = ws or self.ws
+        if ws is None:
+            return
+        while not self._closed.is_set() and self.ws is ws:
             try:
-                raw = self.ws.recv()
+                raw = ws.recv()
             except websocket.WebSocketTimeoutException:
                 # 握手超時參數也會套用到 recv；閒置時不能退出監聽線程。
                 continue
@@ -510,13 +557,10 @@ class TerminalClient:
                 self.received += 1
                 self._cond.notify_all()
 
-            _persist_agent_message(msg)
-            _persist_listen_message(msg)
-            _persist_chat_message(msg)
-            _persist_log_message(msg)
-            _persist_server_message(msg)
-            _persist_loot_message(msg)
-            _persist_plugin_message(msg)
+            try:
+                _persistence_executor.submit(_persist_received_message, msg)
+            except Exception as e:
+                print(f"[database sync error] {type(e).__name__}: {e}")
 
             if self.on_message is not None:
                 try:
@@ -532,36 +576,46 @@ class TerminalClient:
                 except Exception as e:
                     print(f"[message listener error] {type(e).__name__}: {e}")
 
-        self._closed.set()
+        if self.ws is ws:
+            self._closed.set()
         with self._cond:
             self._cond.notify_all()
 
     # ---------- 發 ----------
     def send_path(self, path: str, body: Optional[dict] = None) -> None:
-        if not self.connected:
-            raise RuntimeError("WebSocket not connected")
         payload = json.dumps({"path": path, "body": body or {}}, ensure_ascii=False)
-        with self._lock:
-            self.ws.send(payload)
-            self.sent += 1
+        with self._connect_lock:
+            ws = self.ws
+            if (ws is None or not getattr(ws, "connected", False)
+                    or self._closed.is_set() or self._shutdown.is_set()):
+                raise RuntimeError("WebSocket not connected")
+            with self._lock:
+                ws.send(payload)
+                self.sent += 1
 
     def send_raw(self, text: str) -> None:
         """發原始文本（不想用 {path, body} 格式時）。"""
-        if not self.connected:
-            raise RuntimeError("WebSocket not connected")
-        with self._lock:
-            self.ws.send(text)
-            self.sent += 1
+        with self._connect_lock:
+            ws = self.ws
+            if (ws is None or not getattr(ws, "connected", False)
+                    or self._closed.is_set() or self._shutdown.is_set()):
+                raise RuntimeError("WebSocket not connected")
+            with self._lock:
+                ws.send(text)
+                self.sent += 1
 
     def send_binary(self, payload: bytes) -> None:
         """發送文件二進制幀。"""
-        if not self.connected:
-            raise RuntimeError("WebSocket not connected")
         if not isinstance(payload, (bytes, bytearray, memoryview)):
             raise TypeError("binary payload must be bytes-like")
-        with self._lock:
-            self.ws.send_binary(bytes(payload))
-            self.sent += 1
+        with self._connect_lock:
+            ws = self.ws
+            if (ws is None or not getattr(ws, "connected", False)
+                    or self._closed.is_set() or self._shutdown.is_set()):
+                raise RuntimeError("WebSocket not connected")
+            with self._lock:
+                ws.send_binary(bytes(payload))
+                self.sent += 1
 
     # ---------- 等 ----------
     def wait_for(self, path: Optional[str] = None, timeout: int = 30,
@@ -618,6 +672,7 @@ class TerminalClient:
 
     # ---------- 關 ----------
     def close(self, timeout: int = 5) -> None:
+        self._shutdown.set()
         self._closed.set()
         with self._cond:
             self._cond.notify_all()
@@ -658,6 +713,74 @@ class TerminalClient:
 # =========================
 _client: Optional[TerminalClient] = None
 _client_lock = threading.Lock()
+_reconnect_supervisor = None
+_reconnect_supervisor_lock = threading.Lock()
+
+
+class TeamServerReconnectSupervisor:
+    """Keep the shared TeamServer connection alive with bounded backoff."""
+
+    def __init__(self, config: Optional[dict] = None, *,
+                 initial_delay: float = 1.0, max_delay: float = 30.0,
+                 check_interval: float = 1.0):
+        self.config = dict(config) if config is not None else None
+        self.initial_delay = max(0.05, float(initial_delay))
+        self.max_delay = max(self.initial_delay, float(max_delay))
+        self.check_interval = max(0.05, float(check_interval))
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> "TeamServerReconnectSupervisor":
+        if self._thread and self._thread.is_alive():
+            return self
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run, name="teamserver-reconnect", daemon=True
+        )
+        self._thread.start()
+        return self
+
+    def _run(self) -> None:
+        delay = self.initial_delay
+        while not self._stop.wait(self.check_interval):
+            if is_connected():
+                delay = self.initial_delay
+                continue
+            if self._stop.wait(delay):
+                return
+            try:
+                if start_teamserver_listener(self.config, start_supervisor=False):
+                    print("[+] TeamServer WebSocket reconnected", flush=True)
+                    delay = self.initial_delay
+                else:
+                    delay = min(self.max_delay, delay * 2)
+            except Exception as exc:
+                print(f"[!] TeamServer reconnect failed: {type(exc).__name__}", flush=True)
+                delay = min(self.max_delay, delay * 2)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=5)
+
+
+def start_reconnect_supervisor(config: Optional[dict] = None) -> TeamServerReconnectSupervisor:
+    global _reconnect_supervisor
+    with _reconnect_supervisor_lock:
+        if _reconnect_supervisor is None:
+            _reconnect_supervisor = TeamServerReconnectSupervisor(config).start()
+        elif config is not None:
+            _reconnect_supervisor.config = dict(config)
+        return _reconnect_supervisor
+
+
+def stop_reconnect_supervisor() -> None:
+    global _reconnect_supervisor
+    with _reconnect_supervisor_lock:
+        supervisor = _reconnect_supervisor
+        _reconnect_supervisor = None
+    if supervisor is not None:
+        supervisor.stop()
 
 
 def _load_config() -> dict:
@@ -836,17 +959,24 @@ def connect(config: Optional[dict] = None, *,
 
 def start_teamserver_listener(config: Optional[dict] = None, **kwargs) -> bool:
     """建立服務端連接，但不把服務端推送消息輸出到終端。"""
+    start_supervisor = bool(kwargs.pop("start_supervisor", True))
     set_on_message(None)
     if is_connected():
+        if start_supervisor:
+            start_reconnect_supervisor(config)
         return True
 
     try:
         state_info = connect(config, **kwargs)
     except Exception as e:
         print(f"[!] teamserver listener connect failed: {type(e).__name__}: {e}")
+        if start_supervisor:
+            start_reconnect_supervisor(config)
         return False
 
     print(f"[+] teamserver listener connected: {state_info['url']}")
+    if start_supervisor:
+        start_reconnect_supervisor(config)
     return True
 
 
@@ -898,6 +1028,16 @@ def is_connected() -> bool:
     return get_client().connected
 
 
+def wait_until_connected(timeout: float = 30.0) -> bool:
+    """Wait for the current or supervisor-managed connection to become live."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while time.monotonic() < deadline:
+        if is_connected():
+            return True
+        time.sleep(min(0.2, max(0.01, deadline - time.monotonic())))
+    return is_connected()
+
+
 def set_on_message(fn: Optional[Callable[[object], None]]) -> None:
     """註冊回調：每收到一條原始消息就調 fn(msg)。"""
     get_client().on_message = fn
@@ -925,6 +1065,7 @@ def clear_messages() -> None:
 
 def close() -> None:
     """關閉連接（保留對象，state() 仍可查最後狀態）。"""
+    stop_reconnect_supervisor()
     client = _client
     if client is not None:
         client.close()

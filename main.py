@@ -163,11 +163,13 @@ def main() -> int:
         print("[!] TeamServer operations will report that the connection is unavailable")
     else:
         # Start the chat subscriber before the terminal menu so it remains
-        # active for the entire lifetime of `python main.py`.
+        # active for the entire lifetime of `python main.py`.  The reconnect
+        # supervisor may recover the socket after this first attempt fails, so
+        # the subscriber must not depend on an immediate successful handshake.
         try:
             from webSocket import webSocket as ws
-            if ws.start_teamserver_listener(config):
-                teamserver_listener_ready = True
+            teamserver_listener_ready = ws.start_teamserver_listener(config)
+            if teamserver_listener_ready:
                 try:
                     from llm.chat_listener import send_startup_message
                     startup_response = send_startup_message(config.get("user", ""))
@@ -177,24 +179,24 @@ def main() -> int:
                         print(f"[!] Startup chat announcement failed: {startup_response}")
                 except Exception as exc:
                     print(f"[!] Startup chat announcement failed: {type(exc).__name__}: {exc}")
-
-                try:
-                    from llm.chat_listener import start_chat_ai_listener
-                    listener = start_chat_ai_listener(config)
-                    if listener is not None:
-                        chat_ai_listener_ready = True
-                        print("[+] Chat AI listener ready; mention the current login user to trigger it")
-                except Exception as exc:
-                    print(f"[!] Chat AI listener unavailable: {type(exc).__name__}: {exc}")
             else:
-                print("[!] Chat AI listener unavailable: WebSocket connection failed")
+                print("[!] TeamServer WebSocket unavailable; reconnect supervisor is running")
+
+            try:
+                from llm.chat_listener import start_chat_ai_listener
+                listener = start_chat_ai_listener(config)
+                if listener is not None:
+                    chat_ai_listener_ready = True
+                    print("[+] Chat AI listener ready; mention the current login user to trigger it")
+            except Exception as exc:
+                print(f"[!] Chat AI listener unavailable: {type(exc).__name__}: {exc}")
         except Exception as e:
             print(f"[!] Chat AI listener unavailable: {type(e).__name__}: {e}")
 
     try:
         if background:
-            if not teamserver_login_ok or not teamserver_listener_ready:
-                print("[!] background mode requires a live TeamServer listener; exiting")
+            if not teamserver_login_ok:
+                print("[!] background mode requires a successful TeamServer login; exiting")
                 return 1
             if not chat_ai_listener_ready:
                 print("[!] background mode requires an enabled Chat AI listener; exiting")

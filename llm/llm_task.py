@@ -19,6 +19,38 @@ _SENSITIVE_PROGRESS_VALUE = re.compile(
     r"(?i)\b(api[_ -]?key|token|password|passwd|secret|cookie|authorization|bearer)"
     r"\b\s*[:=]\s*[^\s,;]+"
 )
+MAX_CONTEXT_CHARS = 120_000
+MAX_CONTEXT_MESSAGES = 96
+
+
+def compact_messages(messages: list[dict], *,
+                     max_chars: int = MAX_CONTEXT_CHARS,
+                     max_messages: int = MAX_CONTEXT_MESSAGES) -> list[dict]:
+    """Keep the system prompt and newest turns within a bounded request size."""
+    valid = [
+        item for item in messages
+        if isinstance(item, dict)
+        and item.get("role") in {"system", "user", "assistant", "tool"}
+    ]
+    systems = [item for item in valid if item.get("role") == "system"]
+    conversation = [item for item in valid if item.get("role") != "system"]
+    selected = []
+    total = sum(len(json.dumps(item, ensure_ascii=False, default=str))
+                for item in systems)
+    for item in reversed(conversation):
+        encoded_size = len(json.dumps(item, ensure_ascii=False, default=str))
+        if selected and (len(selected) >= max_messages or total + encoded_size > max_chars):
+            break
+        if not selected and total + encoded_size > max_chars:
+            continue
+        selected.append(item)
+        total += encoded_size
+    selected.reverse()
+
+    # Do not start a request with an orphaned tool result from an older turn.
+    while selected and selected[0].get("role") == "tool":
+        selected.pop(0)
+    return systems + selected
 
 
 def load_context(path: Path) -> list[dict]:
